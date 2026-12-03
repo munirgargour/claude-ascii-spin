@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface as Engine, Register, Timer } from 'claude-code'
 
 import { gradientColor, randomPalette } from './palettes'
-import { MIN_ROWS, renderFrame, ROWS, SHAPES } from './shapes'
+import { COLS, MIN_ROWS, renderFrame, ROWS, SHAPES } from './shapes'
 import type { ShapeName } from './shapes'
 
 // Empty frame = band hidden.
@@ -21,6 +21,7 @@ let b = 0
 let phase = 0 // how far the gradient has scrolled
 let palette = randomPalette()
 let fit = ROWS // rows the shape is drawn at, learned at each draw
+let fitCols = COLS // columns the band can hold, learned at each draw
 let room: { rows: number; cols: number } | undefined // the band's space, from the last draw
 
 function start($: Engine) {
@@ -31,15 +32,15 @@ function start($: Engine) {
     a += 0.14
     b += 0.065
     phase += 0.011 // gradient loops every ~9 s
-    void update($, frame, () => renderFrame(name, a, b, fit))
+    void update($, frame, () => renderFrame(name, a, b, fit, fitCols))
   })
 }
 
 // Which limit sets the size: this mod's cap, the band's height, or the terminal's width.
 function sizeNote(): string {
   if (!room) return ''
-  const by = fit === ROWS ? 'the mod cap' : fit === room.rows ? 'the band height' : 'the terminal width'
-  return ` Size: ${fit} rows (cap ${ROWS}; band has ${room.rows} rows x ${room.cols} cols; limited by ${by}).`
+  const by = fit === ROWS ? 'the mod cap' : 'the band height'
+  return ` Size: ${fit} rows x ${fitCols} cols (cap ${ROWS} rows; band has ${room.rows} rows x ${room.cols} cols; height limited by ${by}).`
 }
 
 async function stop($: Engine) {
@@ -94,7 +95,8 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    fit = Math.min(ROWS, e.props.maxRows, Math.floor(e.props.bodyColumns / 2.5)) // fit height and width
+    fit = Math.min(ROWS, e.props.maxRows)
+    fitCols = Math.max(1, e.props.bodyColumns - 1) // full width; each shape scales to whichever limit it meets first
     room = { rows: e.props.maxRows, cols: e.props.bodyColumns }
     const rows = await read($, frame)
     // too short a slot would make it scroll; skip rather than draw half a shape

@@ -10,6 +10,8 @@ export const ROWS = 48 // full size; renderFrame shrinks to fit a shorter slot
 export const MIN_ROWS = 6
 export const colsFor = (rows: number) => Math.round(rows * 2.5)
 export const COLS = colsFor(ROWS)
+// Share of the frame a shape may reach; the rest is margin, so the band's edge rows never cut a tip.
+const FILL = 0.9
 const SHADES = '.,-~:;=!*#$@'
 const LIGHT = norm([0, 1, -1])
 const VIEW_DIST = 3 // every shape fits inside radius 1
@@ -115,8 +117,8 @@ function inside([x, y]: Pt, poly: Pt[]): boolean {
   return hit
 }
 
-function extrude(parts: Part[]): Sample[] {
-  const step = 0.01 // dense enough for no holes at full size
+function extrude(parts: Part[], step = 0.01): Sample[] {
+  // step 0.01 is dense enough for no holes at full size; a shape drawn larger passes a finer one
   const all = parts.flatMap(p => p.outline)
   const xs = all.map(p => p[0])
   const ys = all.map(p => p[1])
@@ -176,7 +178,7 @@ const knife = () =>
         [-2.5, -0.85], [-1.9, -0.7], [-1.5, -0.85], [-0.9, -0.7], [-0.3, -0.75]],
       depth: 0.9,
     },
-  ])
+  ], 0.0035) // drawn up to ~3x larger when it fills the width, so sample finer
 
 // Turn every sample about the z axis (in the screen plane); positive tips a right-pointing shape up.
 function tiltZ(samples: Sample[], angle: number): Sample[] {
@@ -299,7 +301,7 @@ const BUILDERS = { donut: torus, cube, globe, pyramid, diamond, star, heart, kni
 export type ShapeName = keyof typeof BUILDERS
 export const SHAPES = Object.keys(BUILDERS) as ShapeName[]
 // Shapes that keep their pose and turn only about the vertical (Y) axis.
-const Y_ONLY = new Set<ShapeName>(['handgun'])
+const Y_ONLY = new Set<ShapeName>(['handgun', 'knife']) // knife rests level, edge down
 
 const cache = new Map<ShapeName, Sample[]>()
 function samples(name: ShapeName): Sample[] {
@@ -318,14 +320,37 @@ function rotate(v: Vec, a: number, b: number): Vec {
   return [x2 * cc - y1 * sc, x2 * sc + y1 * cc, z2]
 }
 
-/** One frame of `name` at rotation angles a, b: `rows` strings of colsFor(rows) characters. */
-export function renderFrame(name: ShapeName, a: number, b: number, rows = ROWS): string[] {
+// How far a shape reaches on screen per unit of scale, over every angle it can turn to (x/depth, y/depth).
+// A tumbling shape can point any way, so it gets the radius-1 sphere's bound in both directions.
+// A Y-only shape keeps its height, so a long, level one (the knife) can be scaled up to fill the width.
+const reachCache = new Map<ShapeName, { hx: number; hy: number }>()
+function reach(name: ShapeName): { hx: number; hy: number } {
+  let r = reachCache.get(name)
+  if (r) return r
+  const sphere = 1 / Math.sqrt(VIEW_DIST ** 2 - 1)
+  r = { hx: sphere, hy: sphere }
+  if (Y_ONLY.has(name)) {
+    r = { hx: 0, hy: 0 }
+    for (const { p } of samples(name)) {
+      const flat = Math.hypot(p[0], p[2]) // distance from the spin axis
+      r.hx = Math.max(r.hx, flat / Math.sqrt(VIEW_DIST ** 2 - flat ** 2)) // widest, at its best angle
+      r.hy = Math.max(r.hy, Math.abs(p[1]) / (VIEW_DIST - flat)) // tallest, when nearest the viewer
+    }
+  }
+  reachCache.set(name, r)
+  return r
+}
+
+/** One frame of `name` at rotation angles a, b: `rows` strings of `cols` characters. */
+export function renderFrame(name: ShapeName, a: number, b: number, rows = ROWS, cols = colsFor(rows)): string[] {
   // rotate(v, 0, t) is a pure Y turn; use the faster angle so it keeps pace with the rest
   const [ra, rb] = Y_ONLY.has(name) ? [0, a] : [a, b]
   const ROWS = rows
-  const COLS = colsFor(rows)
-  const KY = ROWS * 1.4
-  const KX = KY * 2 // terminal cells are about twice as tall as wide
+  const COLS = cols
+  const { hx, hy } = reach(name)
+  // terminal cells are about twice as tall as wide, so KX = 2 KY; take the scale that fits both ways
+  const KY = FILL * Math.min(ROWS / (2 * hy), COLS / (4 * hx))
+  const KX = KY * 2
   const chars: string[] = new Array(ROWS * COLS).fill(' ')
   const depth: number[] = new Array(ROWS * COLS).fill(0)
   for (const { p, n, tint } of samples(name)) {

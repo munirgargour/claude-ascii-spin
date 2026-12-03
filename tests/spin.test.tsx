@@ -88,7 +88,20 @@ test('gradientColor hits the stops, blends between them and loops', async () => 
   expect(gradientColor(stops, -0.5)).toBe(gradientColor(stops, 0.5))
 })
 
-test('the handgun turns only about Y: the second angle changes nothing', async () => {
-  expect(renderFrame('handgun', 0.7, 0).join('\n')).toBe(renderFrame('handgun', 0.7, 2.1).join('\n'))
-  expect(renderFrame('handgun', 0.7, 0).join('\n') === renderFrame('handgun', 1.4, 0).join('\n')).toBe(false)
+test('the handgun and knife turn only about Y: the second angle changes nothing', async () => {
+  for (const shape of ['handgun', 'knife'] as const) {
+    expect(renderFrame(shape, 0.7, 0).join('\n')).toBe(renderFrame(shape, 0.7, 2.1).join('\n'))
+    expect(renderFrame(shape, 0.7, 0).join('\n') === renderFrame(shape, 1.4, 0).join('\n')).toBe(false)
+  }
+})
+
+test('given the full width, the level knife fills it while a tumbling shape keeps its size', async () => {
+  const span = (rows: string[]) => {
+    const used = rows.filter(r => r.trim())
+    return Math.max(...used.map(r => r.trimEnd().length)) - Math.min(...used.map(r => r.search(/\S/)))
+  }
+  const height = (rows: string[]) => rows.filter(r => r.trim()).length
+  expect(span(renderFrame('knife', 0, 0, 48, 260)) > 200).toBe(true)
+  expect(span(renderFrame('knife', 0, 0, 48, 260)) > 2 * span(renderFrame('knife', 0, 0, 48))).toBe(true)
+  expect(height(renderFrame('cube', 0.4, 0.2, 48, 260))).toBe(height(renderFrame('cube', 0.4, 0.2, 48)))
 })
