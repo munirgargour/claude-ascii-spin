@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { gradientColor, PALETTES, randomPalette } from '../hooks/palettes'
-import { COLS, colsFor, MIN_ROWS, renderFrame, ROWS, SHAPES } from '../hooks/shapes'
+import { COLS, colsFor, MIN_ROWS, randomShape, renderFrame, ROWS, SHAPES } from '../hooks/shapes'
 
 test('every shape draws a full, non-blank frame that changes as it turns', async () => {
   for (const shape of SHAPES) {
@@ -28,6 +28,9 @@ test('/spin rejects an unknown shape and stores a known one', async ($, on) => {
     return { value: undefined }
   })
   on('store.get', () => ({ value: undefined }))
+  // timers stand in for the engine's; random mode starts its preview
+  on('clock.every', () => ({ value: undefined }))
+  on('clock.after', () => ({ value: undefined }))
   on('command.register', () => ({ value: { command: 'spin' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -37,12 +40,22 @@ test('/spin rejects an unknown shape and stores a known one', async ($, on) => {
     $.command.run({ command: 'spin', args } as Parameters<typeof $.command.run>[0])
 
   const bad = await run('blob')
-  expect(bad.text).toContain('Unknown shape')
+  expect(bad.text).toContain('Unknown choice')
   expect(stored.shape).toBe(undefined)
 
   const good = await run('off')
   expect(good.text).toBe('Spinner off.')
   expect(stored.shape).toBe('off')
+
+  for (const bad of ['random 0', 'random 9999', 'random soon', 'random 5 6', 'cube 5']) {
+    expect((await run(bad)).text?.includes('Spinner set') ?? false).toBe(false)
+  }
+  expect(stored.shape).toBe('off')
+
+  const random = await run('random 5')
+  expect(random.text).toContain('every 5s')
+  expect(stored.shape).toBe('random')
+  expect(stored.every).toBe(5)
 })
 
 test('the band leaves the row to the engine while idle', async ($, on) => {
@@ -104,4 +117,12 @@ test('given the full width, the level knife fills it while a tumbling shape keep
   expect(span(renderFrame('knife', 0, 0, 48, 260)) > 200).toBe(true)
   expect(span(renderFrame('knife', 0, 0, 48, 260)) > 2 * span(renderFrame('knife', 0, 0, 48))).toBe(true)
   expect(height(renderFrame('cube', 0.4, 0.2, 48, 260))).toBe(height(renderFrame('cube', 0.4, 0.2, 48)))
+})
+
+test('randomShape never repeats the shape it is told to avoid', async () => {
+  for (const shape of SHAPES) for (let i = 0; i < 40; i++) {
+    const next = randomShape(shape)
+    expect(next === shape).toBe(false)
+    expect(SHAPES.includes(next)).toBe(true)
+  }
 })

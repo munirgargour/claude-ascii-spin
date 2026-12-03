@@ -4,7 +4,7 @@ import { PPK_PARTS } from './ppk-mask'
 
 type Vec = [number, number, number]
 // p: point on the surface, n: outward unit normal, tint: brightness multiplier (globe stripes)
-type Sample = { p: Vec; n: Vec; tint: number }
+type Sample = { p: Vec; n: Vec; tint: number; two?: boolean } // two: one-sided surface, lit from either face
 
 export const ROWS = 48 // full size; renderFrame shrinks to fit a shorter slot
 export const MIN_ROWS = 6
@@ -286,20 +286,84 @@ const star = () =>
     },
   ])
 
-const heart = () =>
-  extrude([
-    {
-      outline: Array.from({ length: 80 }, (_, i): Pt => {
-        const t = (i / 80) * 2 * Math.PI
-        return [16 * Math.sin(t) ** 3, 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t)]
-      }),
-      depth: 8,
-    },
-  ])
+// Centre a shape on its bounding box and scale it to radius 1.
+function unit(samples: Sample[]): Sample[] {
+  const lo: Vec = [Infinity, Infinity, Infinity]
+  const hi: Vec = [-Infinity, -Infinity, -Infinity]
+  for (const { p } of samples) for (let i = 0; i < 3; i++) { lo[i] = Math.min(lo[i]!, p[i]!); hi[i] = Math.max(hi[i]!, p[i]!) }
+  const c: Vec = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2]
+  const k = 1 / Math.max(...samples.map(({ p }) => Math.hypot(...sub(p, c))))
+  return samples.map(s => ({ ...s, p: [(s.p[0] - c[0]) * k, (s.p[1] - c[1]) * k, (s.p[2] - c[2]) * k] }))
+}
 
-const BUILDERS = { donut: torus, cube, globe, pyramid, diamond, star, heart, knife, handgun }
+// A surface from a formula f(u, v), u and v each 0..1; normals from its slopes.
+function surface(f: (u: number, v: number) => Vec, nu: number, nv: number, two = false): Sample[] {
+  const out: Sample[] = []
+  const e = 1e-4
+  for (let i = 0; i <= nu; i++) {
+    for (let j = 0; j <= nv; j++) {
+      const u = i / nu
+      const v = j / nv
+      const p = f(u, v)
+      const n = norm(cross(sub(f(u + e, v), p), sub(f(u, v + e), p)))
+      out.push({ p, n, tint: 1, two })
+    }
+  }
+  return out
+}
+
+// A round tube of radius r around the curve c(t), t 0..1; normals point straight out from the curve.
+function tube(c: (t: number) => Vec, r: number, along: number, around: number): Sample[] {
+  const out: Sample[] = []
+  for (let i = 0; i <= along; i++) {
+    const t = i / along
+    const p = c(t)
+    const tan = norm(sub(c(t + 1e-4), p))
+    const side = norm(cross(tan, Math.abs(tan[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]))
+    const up = cross(tan, side)
+    for (let j = 0; j < around; j++) {
+      const a = (j / around) * 2 * Math.PI
+      const n: Vec = [side[0] * Math.cos(a) + up[0] * Math.sin(a), side[1] * Math.cos(a) + up[1] * Math.sin(a), side[2] * Math.cos(a) + up[2] * Math.sin(a)]
+      out.push({ p: [p[0] + r * n[0], p[1] + r * n[1], p[2] + r * n[2]], n, tint: 1 })
+    }
+  }
+  return out
+}
+
+const TAU = 2 * Math.PI
+
+// Trefoil knot: a tube that passes through its own loops.
+const knot = () =>
+  unit(tube(t => {
+    const a = t * TAU
+    return [Math.sin(a) + 2 * Math.sin(2 * a), Math.cos(a) - 2 * Math.cos(2 * a), -Math.sin(3 * a)]
+  }, 0.45, 1400, 48))
+
+// Coil spring, five turns along the vertical axis.
+const spring = () =>
+  unit(tube(t => {
+    const a = t * 5 * TAU
+    return [Math.cos(a), (t - 0.5) * 3.2, Math.sin(a)]
+  }, 0.14, 1600, 24))
+
+// Klein bottle, figure-8 form: closed, with no inside or outside.
+const klein = () =>
+  unit(surface((u, v) => {
+    const a = u * TAU
+    const b = v * TAU
+    const r = 2 + Math.cos(a / 2) * Math.sin(b) - Math.sin(a / 2) * Math.sin(2 * b)
+    return [r * Math.cos(a), Math.sin(a / 2) * Math.sin(b) + Math.cos(a / 2) * Math.sin(2 * b), r * Math.sin(a)]
+  }, 500, 160, true))
+
+const BUILDERS = { donut: torus, cube, globe, pyramid, diamond, star, knot, spring, klein, knife, handgun }
 export type ShapeName = keyof typeof BUILDERS
 export const SHAPES = Object.keys(BUILDERS) as ShapeName[]
+
+/** A random shape other than `not`, so random mode never repeats the shape it just showed. */
+export function randomShape(not?: ShapeName): ShapeName {
+  const pool = SHAPES.filter(s => s !== not)
+  return pool[Math.floor(Math.random() * pool.length)] ?? SHAPES[0]!
+}
 // Shapes that keep their pose and turn only about the vertical (Y) axis.
 const Y_ONLY = new Set<ShapeName>(['handgun', 'knife']) // knife rests level, edge down
 
@@ -353,7 +417,7 @@ export function renderFrame(name: ShapeName, a: number, b: number, rows = ROWS, 
   const KX = KY * 2
   const chars: string[] = new Array(ROWS * COLS).fill(' ')
   const depth: number[] = new Array(ROWS * COLS).fill(0)
-  for (const { p, n, tint } of samples(name)) {
+  for (const { p, n, tint, two } of samples(name)) {
     const r = rotate(p, ra, rb)
     const ooz = 1 / (r[2] + VIEW_DIST)
     const x = Math.floor(COLS / 2 + KX * r[0] * ooz)
@@ -362,7 +426,8 @@ export function renderFrame(name: ShapeName, a: number, b: number, rows = ROWS, 
     const i = y * COLS + x
     if (ooz <= (depth[i] ?? 0)) continue
     depth[i] = ooz
-    const lum = Math.max(0, dot(rotate(n, ra, rb), LIGHT)) * tint
+    const facing = dot(rotate(n, ra, rb), LIGHT)
+    const lum = (two ? Math.abs(facing) : Math.max(0, facing)) * tint
     chars[i] = SHADES.charAt(Math.min(SHADES.length - 1, Math.floor(lum * SHADES.length)))
   }
   const out: string[] = []

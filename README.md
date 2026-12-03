@@ -24,11 +24,12 @@ claude plugin install ascii-spin --marketplace munirgargour/claude-ascii-spin
 | --- | --- |
 | `/spin` | Shows the current shape, the choices, and how big it is drawing |
 | `/spin <shape>` | Switches shape and plays a 3-second preview |
+| `/spin random [seconds]` | Switches to a different random shape every so many seconds while Claude works (default 10, from 1 to 3600) |
 | `/spin off` | Turns it off |
 
-Shapes: `donut`, `cube`, `globe`, `pyramid`, `diamond`, `star`, `heart`, `knife`, `handgun`.
+Shapes: `donut`, `cube`, `globe`, `pyramid`, `diamond`, `star`, `knot` (trefoil), `spring`, `klein` (Klein bottle), `knife`, `handgun`.
 
-Your choice is remembered across sessions.
+Your choice, including random mode and its interval, is remembered across sessions.
 
 ## Size
 
@@ -42,7 +43,7 @@ CLAUDE_CODE_NO_FLICKER=0 claude
 
 ## How it works
 
-Every shape is a cloud of surface points with normals. Each frame rotates them, projects them with a depth buffer, and picks a character from `.,-~:;=!*#$@` by how much each point faces the light. Flat outlines (star, heart, knife) are given thickness with side walls; the handgun is traced from a photo's silhouette, and each of its parts gets its own width and rounded edges.
+Every shape is a cloud of surface points with normals. Each frame rotates them, projects them with a depth buffer, and picks a character from `.,-~:;=!*#$@` by how much each point faces the light. Tubes (knot, spring) are wrapped around a curve, and the Klein bottle comes from a formula and is lit from both faces, since it has no single outside. Flat outlines (star, knife) are given thickness with side walls; the handgun is traced from a photo's silhouette, and each of its parts gets its own width and rounded edges.
 
 - `hooks/register.tsx`: the turn hooks, the `/spin` command, and the band above the prompt
 - `hooks/shapes.ts`: the shapes and the renderer
