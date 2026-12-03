@@ -41,6 +41,10 @@ CLAUDE_CODE_NO_FLICKER=0 claude
 
 `/spin` reports the size it is drawing at and which limit applies.
 
+When the band is wider than a shape needs, the shape repeats side by side to fill it. The knife is the exception: it is long and level, so it stretches across the width alone.
+
+The spinner stacks above other mods' bands (atlas, ponytail) instead of replacing them, and leaves them 8 rows of room.
+
 ## How it works
 
 Every shape is a cloud of surface points with normals. Each frame rotates them, projects them with a depth buffer, and picks a character from `.,-~:;=!*#$@` by how much each point faces the light. Tubes (knot, spring) are wrapped around a curve, and the Klein bottle comes from a formula and is lit from both faces, since it has no single outside. Flat outlines (star, knife) are given thickness with side walls; the handgun is traced from a photo's silhouette, and each of its parts gets its own width and rounded edges.

@@ -434,3 +434,12 @@ export function renderFrame(name: ShapeName, a: number, b: number, rows = ROWS, 
   for (let y = 0; y < ROWS; y++) out.push(chars.slice(y * COLS, (y + 1) * COLS).join(''))
   return out
 }
+
+// The long, level knife fills a wide band alone; the rest repeat across it.
+const NO_TILE = new Set<ShapeName>(['knife'])
+
+/** renderFrame, repeated side by side as many times as `cols` holds a natural-width frame. */
+export function renderTiled(name: ShapeName, a: number, b: number, rows: number, cols: number): string[] {
+  const n = NO_TILE.has(name) ? 1 : Math.max(1, Math.floor(cols / colsFor(rows)))
+  return renderFrame(name, a, b, rows, Math.floor(cols / n)).map(row => row.repeat(n))
+}

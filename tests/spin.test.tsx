@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { gradientColor, PALETTES, randomPalette } from '../hooks/palettes'
-import { COLS, colsFor, MIN_ROWS, randomShape, renderFrame, ROWS, SHAPES } from '../hooks/shapes'
+import { COLS, colsFor, MIN_ROWS, randomShape, renderFrame, renderTiled, ROWS, SHAPES } from '../hooks/shapes'
 
 test('every shape draws a full, non-blank frame that changes as it turns', async () => {
   for (const shape of SHAPES) {
@@ -117,6 +117,16 @@ test('given the full width, the level knife fills it while a tumbling shape keep
   expect(span(renderFrame('knife', 0, 0, 48, 260)) > 200).toBe(true)
   expect(span(renderFrame('knife', 0, 0, 48, 260)) > 2 * span(renderFrame('knife', 0, 0, 48))).toBe(true)
   expect(height(renderFrame('cube', 0.4, 0.2, 48, 260))).toBe(height(renderFrame('cube', 0.4, 0.2, 48)))
+})
+
+test('a short, wide band tiles the donut and handgun but draws the knife once', async () => {
+  const n = Math.floor(189 / colsFor(20))
+  expect(n > 1).toBe(true)
+  for (const shape of ['donut', 'handgun'] as const) {
+    const one = renderFrame(shape, 0.3, 0.2, 20, Math.floor(189 / n))
+    expect(renderTiled(shape, 0.3, 0.2, 20, 189).join('\n')).toBe(one.map(r => r.repeat(n)).join('\n'))
+  }
+  expect(renderTiled('knife', 0.7, 0, 20, 189).join('\n')).toBe(renderFrame('knife', 0.7, 0, 20, 189).join('\n'))
 })
 
 test('randomShape never repeats the shape it is told to avoid', async () => {
