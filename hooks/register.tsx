@@ -14,7 +14,6 @@ const DEFAULT_EVERY = 10
 const MAX_EVERY = 3600
 const TICK_MS = 100
 const PREVIEW_MS = 3000
-const RESERVE_ROWS = 8 // shortcut: a fixed guess at the other bands' height, measure it if they outgrow it
 
 // Module state: a reload starts it over, and session.start clears the frame.
 let tick: Timer | undefined
@@ -29,7 +28,6 @@ let palette = randomPalette()
 let fit = ROWS // rows the shape is drawn at, learned at each draw
 let fitCols = COLS // columns the band can hold, learned at each draw
 let room: { rows: number; cols: number } | undefined // the band's space, from the last draw
-let reserved = 0 // rows held back for other mods' bands at the last draw
 
 function start($: Engine) {
   if (tick || shape === 'off') return
@@ -51,7 +49,7 @@ function start($: Engine) {
 function sizeNote(): string {
   if (!room) return ''
   const by = fit === ROWS ? 'the mod cap' : 'the band height'
-  return ` Size: ${fit} rows x ${fitCols} cols (cap ${ROWS} rows; band has ${room.rows} rows x ${room.cols} cols${reserved ? `, ${reserved} kept for other mods` : ''}; height limited by ${by}).`
+  return ` Size: ${fit} rows x ${fitCols} cols (cap ${ROWS} rows; band has ${room.rows} rows x ${room.cols} cols; height limited by ${by}).`
 }
 
 async function stop($: Engine) {
@@ -122,23 +120,17 @@ export const register: Register = on => {
     fitCols = Math.max(1, e.props.bodyColumns - 1) // full width; each shape scales to whichever limit it meets first
     room = { rows: e.props.maxRows, cols: e.props.bodyColumns }
     const rows = await read($, frame)
+    // too short a slot would make it scroll; skip rather than draw half a shape
     if (rows.length === 0 || e.props.hasSurvey || fit < MIN_ROWS || rows.length > e.props.maxRows) {
       return next(e)
     }
-    // stack above the bands beneath (atlas, ponytail) instead of replacing them
-    const below = await next(e).catch(() => undefined)
-    const limit = below ? e.props.maxRows - RESERVE_ROWS : e.props.maxRows
-    reserved = below ? RESERVE_ROWS : 0
-    fit = Math.min(ROWS, limit)
-    // too short a slot would make it scroll; skip rather than draw half a shape
-    if (fit < MIN_ROWS || rows.length > limit) return below
+    // takes the whole band while spinning; other mods' bands (atlas, ponytail) come back when it stops
     const { Box, Text } = $.ui.resolve(e)
     return (
       <Box flexDirection="column">
         {rows.map((row, i) => (
           <Text color={gradientColor(palette.stops, phase + (i / rows.length) * 0.5)}>{row}</Text>
         ))}
-        {below}
       </Box>
     )
   })

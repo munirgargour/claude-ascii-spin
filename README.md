@@ -43,7 +43,7 @@ CLAUDE_CODE_NO_FLICKER=0 claude
 
 When the band is wider than a shape needs, the shape repeats side by side to fill it, up to 3 copies. The knife is the exception: it is long and level, so it stretches across the width alone.
 
-The spinner stacks above other mods' bands (atlas, ponytail) instead of replacing them, and leaves them 8 rows of room.
+While it spins, the spinner takes the whole band, so other mods' bands (atlas, ponytail) are hidden until the turn ends.
 
 ## How it works
 
