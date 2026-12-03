@@ -437,9 +437,10 @@ export function renderFrame(name: ShapeName, a: number, b: number, rows = ROWS, 
 
 // The long, level knife fills a wide band alone; the rest repeat across it.
 const NO_TILE = new Set<ShapeName>(['knife'])
+const MAX_TILES = 3 // more copies squeeze each one narrower than it reads well
 
-/** renderFrame, repeated side by side as many times as `cols` holds a natural-width frame. */
+/** renderFrame, repeated side by side as many times as `cols` holds a natural-width frame, at most MAX_TILES. */
 export function renderTiled(name: ShapeName, a: number, b: number, rows: number, cols: number): string[] {
-  const n = NO_TILE.has(name) ? 1 : Math.max(1, Math.floor(cols / colsFor(rows)))
+  const n = NO_TILE.has(name) ? 1 : Math.min(MAX_TILES, Math.max(1, Math.floor(cols / colsFor(rows))))
   return renderFrame(name, a, b, rows, Math.floor(cols / n)).map(row => row.repeat(n))
 }

@@ -41,7 +41,7 @@ CLAUDE_CODE_NO_FLICKER=0 claude
 
 `/spin` reports the size it is drawing at and which limit applies.
 
-When the band is wider than a shape needs, the shape repeats side by side to fill it. The knife is the exception: it is long and level, so it stretches across the width alone.
+When the band is wider than a shape needs, the shape repeats side by side to fill it, up to 3 copies. The knife is the exception: it is long and level, so it stretches across the width alone.
 
 The spinner stacks above other mods' bands (atlas, ponytail) instead of replacing them, and leaves them 8 rows of room.
 

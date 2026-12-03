@@ -119,14 +119,13 @@ test('given the full width, the level knife fills it while a tumbling shape keep
   expect(height(renderFrame('cube', 0.4, 0.2, 48, 260))).toBe(height(renderFrame('cube', 0.4, 0.2, 48)))
 })
 
-test('a short, wide band tiles the donut and handgun but draws the knife once', async () => {
-  const n = Math.floor(189 / colsFor(20))
-  expect(n > 1).toBe(true)
+test('a short, wide band tiles the donut and handgun at most 3 times but draws the knife once', async () => {
+  expect(Math.floor(207 / colsFor(20)) > 3).toBe(true) // room for 4, so the cap is what limits it
   for (const shape of ['donut', 'handgun'] as const) {
-    const one = renderFrame(shape, 0.3, 0.2, 20, Math.floor(189 / n))
-    expect(renderTiled(shape, 0.3, 0.2, 20, 189).join('\n')).toBe(one.map(r => r.repeat(n)).join('\n'))
+    const one = renderFrame(shape, 0.3, 0.2, 20, Math.floor(207 / 3))
+    expect(renderTiled(shape, 0.3, 0.2, 20, 207).join('\n')).toBe(one.map(r => r.repeat(3)).join('\n'))
   }
-  expect(renderTiled('knife', 0.7, 0, 20, 189).join('\n')).toBe(renderFrame('knife', 0.7, 0, 20, 189).join('\n'))
+  expect(renderTiled('knife', 0.7, 0, 20, 207).join('\n')).toBe(renderFrame('knife', 0.7, 0, 20, 207).join('\n'))
 })
 
 test('randomShape never repeats the shape it is told to avoid', async () => {

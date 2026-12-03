@@ -1,0 +1,17 @@
+
+tests/spin.test.tsx:
+(pass) every shape draws a full, non-blank frame that changes as it turns [483.12ms]
+(pass) a shorter slot gets a smaller frame of the right size [6.51ms]
+(pass) /spin rejects an unknown shape and stores a known one [32.36ms]
+(pass) the band leaves the row to the engine while idle [16.85ms]
+(pass) 20 distinct gradients of valid hex stops [0.94ms]
+(pass) gradientColor hits the stops, blends between them and loops [0.20ms]
+(pass) the handgun and knife turn only about Y: the second angle changes nothing [91.84ms]
+(pass) given the full width, the level knife fills it while a tumbling shape keeps its size [54.94ms]
+(pass) a short, wide band tiles the donut and handgun at most 3 times but draws the knife once [80.30ms]
+(pass) randomShape never repeats the shape it is told to avoid [5.24ms]
+
+ 10 pass
+ 0 fail
+Ran 10 tests across 1 file. [0.92s]
+exit=0
