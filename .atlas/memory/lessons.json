@@ -7,16 +7,52 @@
    "kind": "contract",
    "files": [],
    "first_seen": "2026-12-03T21:03:05Z",
-   "shown": 0,
-   "wins": 0,
+   "shown": 10,
+   "wins": 5,
+   "losses": 0,
+   "blocks": 4,
+   "sessions": [
+    "215372a21e",
+    "a5735a2860",
+    "b704250dac"
+   ],
+   "status": "graduated",
+   "text": "Do not edit code in the main thread; dispatch atlas:implementer, or end with a green test run.",
+   "last_seen": "2026-12-03T21:32:06Z"
+  },
+  {
+   "id": "62c7175522a3",
+   "test": "contract:a",
+   "kind": "contract",
+   "files": [],
+   "first_seen": "2026-12-03T21:08:23Z",
+   "shown": 2,
+   "wins": 2,
    "losses": 0,
    "blocks": 1,
    "sessions": [
-    "215372a21e"
+    "a5735a2860"
    ],
-   "status": "candidate",
-   "text": "Do not edit code in the main thread; dispatch atlas:implementer, or end with a green test run.",
-   "last_seen": "2026-12-03T21:03:05Z"
+   "status": "proven",
+   "text": "When you ship code, end with a green test run in this prompt; the gate re-runs it as the proof.",
+   "last_seen": "2026-12-03T21:08:23Z"
+  },
+  {
+   "id": "ff029d866a08",
+   "test": "contract:o",
+   "kind": "contract",
+   "files": [],
+   "first_seen": "2026-12-03T21:08:23Z",
+   "shown": 2,
+   "wins": 2,
+   "losses": 0,
+   "blocks": 1,
+   "sessions": [
+    "a5735a2860"
+   ],
+   "status": "proven",
+   "text": "When code ships, tag todos [implement] and [verify].",
+   "last_seen": "2026-12-03T21:08:23Z"
   }
  ]
 }
