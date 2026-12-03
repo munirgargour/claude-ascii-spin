@@ -1,0 +1,94 @@
+import { expect, test } from 'claude-code/testing'
+
+import { gradientColor, PALETTES, randomPalette } from '../hooks/palettes'
+import { COLS, colsFor, MIN_ROWS, renderFrame, ROWS, SHAPES } from '../hooks/shapes'
+
+test('every shape draws a full, non-blank frame that changes as it turns', async () => {
+  for (const shape of SHAPES) {
+    const one = renderFrame(shape, 0.3, 0.2)
+    const two = renderFrame(shape, 0.8, 0.5)
+    expect(one.length).toBe(ROWS)
+    for (const row of one) expect(row.length).toBe(COLS)
+    expect(one.join('').trim().length > 20).toBe(true)
+    expect(one.join('\n') === two.join('\n')).toBe(false)
+  }
+})
+
+test('a shorter slot gets a smaller frame of the right size', async () => {
+  const small = renderFrame('cube', 0.3, 0.2, MIN_ROWS)
+  expect(small.length).toBe(MIN_ROWS)
+  for (const row of small) expect(row.length).toBe(colsFor(MIN_ROWS))
+  expect(small.join('').trim().length > 10).toBe(true)
+})
+
+test('/spin rejects an unknown shape and stores a known one', async ($, on) => {
+  const stored: Record<string, unknown> = {}
+  on('store.set', (_, e) => {
+    stored[e.key] = e.value
+    return { value: undefined }
+  })
+  on('store.get', () => ({ value: undefined }))
+  on('command.register', () => ({ value: { command: 'spin' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  // origin and presentation are the engine's; the hook reads neither
+  const run = (args: string) =>
+    $.command.run({ command: 'spin', args } as Parameters<typeof $.command.run>[0])
+
+  const bad = await run('blob')
+  expect(bad.text).toContain('Unknown shape')
+  expect(stored.shape).toBe(undefined)
+
+  const good = await run('off')
+  expect(good.text).toBe('Spinner off.')
+  expect(stored.shape).toBe('off')
+})
+
+test('the band leaves the row to the engine while idle', async ($, on) => {
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine</Text>
+  })
+  const ui = await $.ui.mount({
+    plugin: 'ascii-spin',
+    component: 'AbovePrompt',
+    surface: 'terminal',
+    props: {
+      hasSurvey: false,
+      isCollapsed: false,
+      isWorking: false,
+      maxRows: 20,
+      bodyColumns: 80,
+      scroll: { offset: 0, bodyRows: 20 },
+      view: {},
+    },
+  })
+  expect((await ui.find({ type: 'Text' }))?.text).toBe('engine')
+  await ui.unmount()
+})
+
+test('20 distinct gradients of valid hex stops', async () => {
+  expect(PALETTES.length).toBe(20)
+  expect(new Set(PALETTES.map(p => p.name)).size).toBe(20)
+  for (const p of PALETTES) {
+    expect(p.stops.length >= 2).toBe(true)
+    for (const stop of p.stops) expect(/^#[0-9a-f]{6}$/.test(stop)).toBe(true)
+  }
+  for (let i = 0; i < 50; i++) expect(PALETTES.includes(randomPalette())).toBe(true)
+})
+
+test('gradientColor hits the stops, blends between them and loops', async () => {
+  const stops = ['#000000', '#ff0000']
+  expect(gradientColor(stops, 0)).toBe('#000000')
+  expect(gradientColor(stops, 0.5)).toBe('#ff0000')
+  expect(gradientColor(stops, 0.25)).toBe('#800000')
+  expect(gradientColor(stops, 0.75)).toBe('#800000') // blending back to the first stop
+  expect(gradientColor(stops, 1.5)).toBe(gradientColor(stops, 0.5))
+  expect(gradientColor(stops, -0.5)).toBe(gradientColor(stops, 0.5))
+})
+
+test('the handgun turns only about Y: the second angle changes nothing', async () => {
+  expect(renderFrame('handgun', 0.7, 0).join('\n')).toBe(renderFrame('handgun', 0.7, 2.1).join('\n'))
+  expect(renderFrame('handgun', 0.7, 0).join('\n') === renderFrame('handgun', 1.4, 0).join('\n')).toBe(false)
+})

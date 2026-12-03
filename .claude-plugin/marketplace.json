@@ -1,0 +1,6 @@
+{
+  "name": "claude-ascii-spin",
+  "owner": { "name": "Munir Gargour" },
+  "description": "ascii-spin: a spinning 3D ASCII shape above the Claude Code prompt while Claude works.",
+  "plugins": [{ "name": "ascii-spin", "source": "./" }]
+}
