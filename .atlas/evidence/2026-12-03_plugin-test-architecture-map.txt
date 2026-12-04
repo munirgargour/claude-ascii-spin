@@ -1,0 +1,17 @@
+Testing the mod in K:\Projects\claude-ascii
+
+tests\spin.test.tsx:
+(pass) every shape draws a full, non-blank frame that changes as it turns [901.06ms]
+(pass) a shorter slot gets a smaller frame of the right size [11.60ms]
+(pass) /spin rejects an unknown shape and stores a known one [52.97ms]
+(pass) the band leaves the row to the engine while idle [31.64ms]
+(pass) 20 distinct gradients of valid hex stops [1.76ms]
+(pass) gradientColor hits the stops, blends between them and loops [0.36ms]
+(pass) the handgun and knife turn only about Y: the second angle changes nothing [164.72ms]
+(pass) given the full width, the level knife fills it while a tumbling shape keeps its size [94.13ms]
+(pass) a short, wide band tiles the donut and handgun at most 3 times but draws the knife once [139.37ms]
+(pass) randomShape never repeats the shape it is told to avoid [10.68ms]
+
+ 10 pass
+ 0 fail
+Ran 10 tests across 1 file. [1.57s]

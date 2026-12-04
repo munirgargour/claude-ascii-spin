@@ -16,5 +16,24 @@
     "verified_at": "2026-12-03T21:08:12+00:00",
     "verified_by": "atlas:verifier",
     "stamped_by": "lead"
+  },
+  {
+    "id": "ARCH-MAP-1",
+    "surface": "backend",
+    "category": "docs",
+    "severity": "medium",
+    "title": "Architecture map written to docs/architecture/overview.md; plugin tests unchanged and green",
+    "evidence": [
+      ".atlas/evidence/2026-12-03_plugin-test-architecture-map.txt",
+      "docs/architecture/overview.md"
+    ],
+    "doc_refs": [],
+    "reproduction": "claude plugin test .",
+    "proposed_fix": "",
+    "blast_radius": "module",
+    "status": "verified",
+    "verified_at": "2026-12-04T02:34:45+00:00",
+    "verified_by": "lead",
+    "stamped_by": "lead"
   }
 ]
