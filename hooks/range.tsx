@@ -1,22 +1,20 @@
 import type { ClientKeyEvent, ClientModule, ClientPointerEvent, JsonValue } from 'claude-code'
 
 import {
-  camera, compose, fire, hitAt, KICK_MS, killPayload, newGame, pack, project, renderWorld, ROUND_MS, seeded, setAim, startReload, step,
+  camera, compose, fire, hitAt, inkCode, KICK_MS, killPayload, newGame, pack, project, renderWorld, ROUND_MS, seeded, setAim, startReload, step,
 } from './fps'
 import type { Frame, Game, GunMesh } from './fps'
 import { gradientColor } from './palettes'
 
 // `/spin game`: a fixed-camera firing range in a pane. The 3D world is in fps.ts; this file is the surface
-// module: input, the gun model (rasterized with a z-buffer and turned to the aim), the effects, the HUD and
-// the composition into colored runs.
+// module: input, the gun model (rasterized with a z-buffer, ASCII-shaded, and turned to the aim), the effects,
+// the HUD and the composition into colored runs.
 
 const TICK_MS = 33
 const FALLBACK = { cols: 80, rows: 24 } // before the first layout
 const MAX_TRIS = 30_000
 const PIVOT = [0.55, -0.5, 1.5] // the grip, in camera space: right, up, forward (metres)
-const TOE = 0.5 // the viewmodel is drawn from an angled camera: the barrel points this far left of the aim
-const YAW = [-0.45, 0.35] // how far the gun can turn left and right of straight ahead
-const PITCH = 0.3 // and up or down
+export const LIMITS = { yaw: (75 * Math.PI) / 180, pitch: (60 * Math.PI) / 180 } // how far the gun can turn from straight ahead
 const RECOIL = { back: 0.08, rise: 0.09 } // metres along the barrel and radians of muzzle rise at the start of a kick
 const KEY = unit([-0.4, 0.6, -0.7]) // the gun's key light, in camera space
 const HALF = unit([KEY[0]!, KEY[1]!, KEY[2]! - 1]) // its half-vector with the view direction (0, 0, -1)
@@ -125,22 +123,37 @@ function aimPoint(g: Game): Vec {
   return [((a.x - k.cx) / k.f) * t, (-(a.y - k.cy) / k.f) * t, t]
 }
 
-/** The grip, the barrel direction and the model's scale: recoil kicks it back and raises the muzzle. */
-export function gunPose(g: Game, mesh: GunMesh = g.gun ?? RIFLE): Pose {
-  const a = aimPoint(g)
-  const dx = a[0] - PIVOT[0]!
-  const dy = a[1] - PIVOT[1]!
-  const dz = a[2] - PIVOT[2]!
-  const k = g.kick / KICK_MS
-  const yaw = clamp(Math.atan2(dx, dz), YAW[0]!, YAW[1]!) - TOE
-  const pitch = clamp(Math.atan2(dy, Math.hypot(dx, dz)), -PITCH, PITCH) + RECOIL.rise * k
+/** The frame (forward f, up u, right r) of a gun pointing along `d`, clamped to LIMITS, plus `rise` radians of muzzle rise. */
+function orient(d: Vec, rise: number) {
+  const yaw = clamp(Math.atan2(d[0], d[2]), -LIMITS.yaw, LIMITS.yaw)
+  const pitch = clamp(Math.atan2(d[1], Math.hypot(d[0], d[2])), -LIMITS.pitch, LIMITS.pitch) + rise
   const f: Vec = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)]
   const rl = Math.hypot(f[2], f[0])
   const r: Vec = [f[2] / rl, 0, -f[0] / rl]
   const u: Vec = [f[1] * r[2], f[2] * r[0] - f[0] * r[2], -f[1] * r[0]]
-  const back = RECOIL.back * k
+  return { f, u, r }
+}
+
+/**
+ * The grip, the barrel direction and the model's scale: recoil kicks it back and raises the muzzle. The barrel axis (the
+ * bore, `tip[1]` above the grip, along f) is what passes through the aim point, so the orientation is solved from the bore
+ * and not the grip; turning moves the bore, so it is solved again from where it ended up.
+ */
+export function gunPose(g: Game, mesh: GunMesh = g.gun ?? RIFLE): Pose {
+  const a = aimPoint(g)
+  const rig = rigOf(mesh)
+  const k = g.kick / KICK_MS
   const len = clamp(0.55 + 0.7 * mesh.lengthM, 0.75, 1.3)
-  return { p: [PIVOT[0]! - f[0] * back, PIVOT[1]! - f[1] * back, PIVOT[2]! - f[2] * back], f, u, r, s: len / rigOf(mesh).ext }
+  const s = len / rig.ext
+  const back = RECOIL.back * k
+  let q: Pose = { p: [PIVOT[0]!, PIVOT[1]!, PIVOT[2]!], f: [0, 0, 1], u: [0, 1, 0], r: [1, 0, 0], s }
+  let bore: Vec = [PIVOT[0]!, PIVOT[1]! + s * rig.tip[1], PIVOT[2]!]
+  for (let i = 0; i < 3; i++) {
+    const o = orient([a[0] - bore[0], a[1] - bore[1], a[2] - bore[2]], RECOIL.rise * k)
+    q = { ...o, p: [PIVOT[0]! - o.f[0] * back, PIVOT[1]! - o.f[1] * back, PIVOT[2]! - o.f[2] * back], s }
+    bore = place(q, 0, rig.tip[1], 0)
+  }
+  return q
 }
 
 const place = (q: Pose, a: number, b: number, c: number): Vec => [
@@ -148,6 +161,14 @@ const place = (q: Pose, a: number, b: number, c: number): Vec => [
   q.p[1] + q.s * (a * q.f[1] + b * q.u[1] + c * q.r[1]),
   q.p[2] + q.s * (a * q.f[2] + b * q.u[2] + c * q.r[2]),
 ]
+
+/** The barrel axis in camera space: a point in the bore and the muzzle tip. */
+export function barrel(g: Game): { bore: Vec; tip: Vec } {
+  const mesh = g.gun ?? RIFLE
+  const [a, b, c] = rigOf(mesh).tip
+  const q = gunPose(g, mesh)
+  return { bore: place(q, 0, b, 0), tip: place(q, a, b, c) }
+}
 
 /** The muzzle tip in pixels; null if the gun is behind the eye. */
 export function muzzleTip(g: Game): { x: number; y: number } | null {
@@ -188,13 +209,14 @@ function normals(r: Rig) {
   }
 }
 
-/** Gunmetal under the key light, with a specular highlight; (nx, ny, nz) need not be unit. */
-function metal(nx: number, ny: number, nz: number): number {
+/** Gunmetal under the key light (Lambert), with a specular highlight; (nx, ny, nz) need not be unit. Sets the pixel's color and ramp character. */
+function metal(F: Frame, i: number, nx: number, ny: number, nz: number) {
   const l = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1)
   const d = Math.max(0, (nx * KEY[0]! + ny * KEY[1]! + nz * KEY[2]!) * l)
   const spec = Math.max(0, (nx * HALF[0]! + ny * HALF[1]! + nz * HALF[2]!) * l) ** 24 * 150
   const lit = 0.22 + 0.78 * d
-  return pack(72 * lit + spec, 78 * lit + spec, 90 * lit + spec)
+  F.pix[i] = pack(104 * lit + spec, 112 * lit + spec, 130 * lit + spec)
+  F.gl[i] = inkCode(lit + spec / 255)
 }
 
 type Tri = { v: [number, number, number]; x: number[]; y: number[]; den: number; xa: number; xb: number; ya: number; yb: number }
@@ -226,7 +248,8 @@ function texel(r: Rig, F: Frame, q: Tri, x: number, y: number) {
   if (z >= F.gz[i]!) return
   F.gz[i] = z
   F.gun[i] = 1
-  F.pix[i] = metal(blend(r.nrm, 3, 0, q, w), blend(r.nrm, 3, 1, q, w), blend(r.nrm, 3, 2, q, w))
+  F.pri[i] = 4
+  metal(F, i, blend(r.nrm, 3, 0, q, w), blend(r.nrm, 3, 1, q, w), blend(r.nrm, 3, 2, q, w))
 }
 
 function triangle(r: Rig, F: Frame, v: [number, number, number]) {
@@ -246,29 +269,34 @@ function drawGun(g: Game, F: Frame) {
 
 // --- effects, in pixels
 
-const plot = (F: Frame, x: number, y: number, q: number) => {
+/** An effect pixel: color `q`, drawn as the character `c`, over everything. */
+const plot = (F: Frame, x: number, y: number, q: number, c: string) => {
   const px = Math.round(x)
   const py = Math.round(y)
-  if (px >= 0 && py >= 0 && px < F.w && py < F.h) F.pix[py * F.w + px] = q
+  if (px < 0 || py < 0 || px >= F.w || py >= F.h) return
+  const i = py * F.w + px
+  F.pix[i] = q
+  F.gl[i] = c.charCodeAt(0)
+  F.pri[i] = 5
 }
 
-function disc(F: Frame, x: number, y: number, r: number, q: number) {
-  for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) if (dx * dx + dy * dy <= r * r + 0.5) plot(F, x + dx, y + dy, q)
+function disc(F: Frame, x: number, y: number, r: number, q: number, c: string) {
+  for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) if (dx * dx + dy * dy <= r * r + 0.5) plot(F, x + dx, y + dy, q, c)
 }
 
 function line(F: Frame, a: { x: number; y: number }, b: { x: number; y: number }, q: number) {
   const n = Math.min(400, Math.ceil(Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y))))
-  for (let i = 0; i <= n; i++) plot(F, a.x + ((b.x - a.x) * i) / (n || 1), a.y + ((b.y - a.y) * i) / (n || 1), q)
+  for (let i = 0; i <= n; i++) plot(F, a.x + ((b.x - a.x) * i) / (n || 1), a.y + ((b.y - a.y) * i) / (n || 1), q, '+')
 }
 
 function drawMarks(g: Game, F: Frame) {
   for (const m of g.marks) {
     if (m.kind === 'hit') {
-      for (const d of [3, 4, 5]) for (const [sx, sy] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) plot(F, m.x + sx! * d, m.y + sy! * d, pack(255, 255, 255))
+      for (const d of [3, 4, 5]) for (const [sx, sy] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) plot(F, m.x + sx! * d, m.y + sy! * d, pack(255, 255, 255), 'X')
       continue
     }
     const p = m.w && project(g, ...m.w)
-    if (p) disc(F, p.x, p.y, 1 + Math.round(((500 - m.ttl) / 500) * 3), pack(196, 172, 128))
+    if (p) disc(F, p.x, p.y, 1 + Math.round(((500 - m.ttl) / 500) * 3), pack(224, 200, 150), '*')
   }
 }
 
@@ -279,9 +307,9 @@ function drawShot(g: Game, F: Frame) {
   const end = g.tracer && project(g, ...g.tracer.w)
   if (end) line(F, tip, end, pack(255, 236, 160))
   if (g.kick < KICK_MS - 70) return
-  disc(F, tip.x, tip.y, 3, pack(255, 190, 70))
-  disc(F, tip.x, tip.y, 1, pack(255, 255, 235))
-  for (const d of [4, 5, 6]) { plot(F, tip.x - d, tip.y, pack(255, 220, 120)); plot(F, tip.x + d, tip.y, pack(255, 220, 120)); plot(F, tip.x, tip.y - d, pack(255, 220, 120)) }
+  disc(F, tip.x, tip.y, 3, pack(255, 190, 70), '*')
+  disc(F, tip.x, tip.y, 1, pack(255, 255, 235), '@')
+  for (const d of [4, 5, 6]) { plot(F, tip.x - d, tip.y, pack(255, 220, 120), '-'); plot(F, tip.x + d, tip.y, pack(255, 220, 120), '-'); plot(F, tip.x, tip.y - d, pack(255, 220, 120), '|') }
 }
 
 // --- text over the cells: HUD and crosshair
@@ -296,6 +324,7 @@ export function hudColors(stops: string[], t: number): Record<HudId, string> {
   return out
 }
 
+/** Text over the cells; `solid`: its spaces overwrite the world too. */
 export function put(F: Frame, x: number, y: number, text: string, c: string, solid = false) {
   if (y < 0 || y >= F.rows) return
   for (let i = 0; i < text.length; i++) {
@@ -303,7 +332,6 @@ export function put(F: Frame, x: number, y: number, text: string, c: string, sol
       const k = y * F.cols + x + i
       F.ch[k] = text[i]!
       F.col[k] = c
-      if (solid) F.bg[k] = '#0c0c0c'
     }
   }
 }
@@ -344,8 +372,8 @@ function paint(g: Game): Frame {
 }
 
 /** The cells (see `compose`), the HUD and the crosshair. */
-function finish(g: Game, F: Frame, bits?: number, flat?: boolean) {
-  compose(F, bits, flat)
+function finish(g: Game, F: Frame, bits?: number) {
+  compose(F, bits)
   const col = hudColors(g.stops, g.t)
   drawHud(g, F, col)
   drawCrosshair(g, F, col.cross)
@@ -358,46 +386,43 @@ export function draw(g: Game): Frame {
   return F
 }
 
-type Run = { c: string; bg: string; text: string }
+type Run = { c: string; text: string }
 
-/** A row as runs of one color pair; a '▀' whose two halves match is a '█' with no backgroundColor, so it joins its neighbors. */
+/** A row as runs of one color; a blank shows no ink, so it joins the run before it whatever its color. */
 export function runs(F: Frame, y: number): Run[] {
   const out: Run[] = []
   for (let x = 0; x < F.cols; x++) {
     const i = y * F.cols + x
-    const c = F.col[i]!
-    const solid = F.ch[i] === '▀' && F.bg[i] === c
-    const bg = solid ? '' : F.bg[i]!
+    const [c, ch] = [F.col[i]!, F.ch[i]!]
     const last = out[out.length - 1]
-    if (last && last.c === c && last.bg === bg) last.text += solid ? '█' : F.ch[i]
-    else out.push({ c, bg, text: solid ? '█' : F.ch[i]! })
+    if (last && (last.c === c || ch === ' ')) last.text += ch
+    else out.push({ c, text: ch })
   }
   return out
 }
 
 // What the serialized tree costs beyond the text: measured on JSON.stringify of the module's tree (see the test).
 const RUN_COST = 54 // a Text with a color: 53 plus a character of slack
-const BG_COST = 21 // its backgroundColor key and quotes
 const ROW_COST = 30 // a Box
 const TREE_COST = 70 // the outer Box
 export const BUDGET = 90_000 // the engine refuses a tree of more than 100000 characters
 
 /** An upper bound of the serialized size of the tree for these rows. */
 export const estimate = (rows: Run[][]) =>
-  rows.reduce((n, r) => n + ROW_COST + r.reduce((m, x) => m + RUN_COST + x.c.length + x.text.length + (x.bg ? BG_COST + x.bg.length : 0), 0), TREE_COST)
+  rows.reduce((n, r) => n + ROW_COST + r.reduce((m, x) => m + RUN_COST + x.c.length + x.text.length, 0), TREE_COST)
 
-// Color depth to try, finest first: bits per channel, then one pixel per cell.
-const LEVELS: [number, boolean][] = [[5, false], [4, false], [3, false], [2, false], [2, true]]
+// Color depth to try, finest first: bits per channel.
+const LEVELS = [5, 4, 3, 2, 1]
 
 /**
- * The frame as rows of runs, within the budget at any pane size: coarser colors until it fits, last one pixel per cell.
+ * The frame as rows of runs, within the budget at any pane size: coarser colors until it fits.
  * shortcut: a pane of more than ~BUDGET cells cannot fit even so, since the text alone is over; the engine's cap then applies.
  */
 export function fit(g: Game, budget = BUDGET): { F: Frame; rows: Run[][] } {
   const F = paint(g)
   let rows: Run[][] = []
-  for (const [bits, flat] of LEVELS) {
-    finish(g, F, bits, flat)
+  for (const bits of LEVELS) {
+    finish(g, F, bits)
     rows = Array.from({ length: F.rows }, (_, y) => runs(F, y))
     if (estimate(rows) <= budget) break
   }
@@ -449,7 +474,7 @@ const Range: ClientModule<JsonValue, number> = (props, surface) => {
   return (
     <Box flexDirection="column">
       {rows.map(row => (
-        <Box>{row.map(r => <Text color={r.c || undefined} backgroundColor={r.bg || undefined}>{r.text}</Text>)}</Box>
+        <Box>{row.map(r => <Text color={r.c || undefined}>{r.text}</Text>)}</Box>
       ))}
     </Box>
   )

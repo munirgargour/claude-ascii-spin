@@ -1,12 +1,12 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import {
-  alive, bounty, DROP_MS, fire, KICK_MS, killPayload, MAX_TARGETS, newGame, pack, project, renderWorld, RELOAD_MS, RISE_MS, ROUND_MS, seeded,
-  setAim, spawn, standing, step,
+  alive, bounty, camera, DROP_MS, fire, hitAt, KICK_MS, killPayload, MAX_TARGETS, newGame, pack, project, renderWorld, RAMP, RELOAD_MS,
+  ROUND_MS, seeded, setAim, spawn, standing, step,
 } from '../hooks/fps'
 import type { Crate, Game, GunMesh, Target } from '../hooks/fps'
 import { PALETTES } from '../hooks/palettes'
-import Range, { BUDGET, draw, estimate, fit, HUD_IDS, hudColors, muzzleTip, onPointer, parseGun, RIFLE, runs } from '../hooks/range'
+import Range, { barrel, BUDGET, draw, estimate, fit, gunPose, HUD_IDS, hudColors, LIMITS, muzzleTip, onPointer, parseGun, RIFLE, runs } from '../hooks/range'
 
 const half = () => 0.5
 const SEED = 1234
@@ -19,13 +19,12 @@ const text = (g: Game) => {
 }
 const gun = (name: string): GunMesh => ({ ...RIFLE, name })
 
-// A game with no crates but those given, and one standing target at (x, z); no random spawns.
+// A game with no crates but those given, and one target standing at (x, z) facing away. (Stepping refills to 3 walkers.)
 function arena(z: number, x = 0, crates: Crate[] = [], mesh: GunMesh | null = null) {
   const g = newGame(half, COLS, ROWS, mesh)
   g.crates = crates
-  g.nextSpawn = 1e9
-  const t: Target = { id: g.nextId++, x, z, age: RISE_MS + 100, ttl: 60_000 }
-  g.targets.push(t)
+  const t: Target = { id: g.nextId++, x, z, yaw: 0, speed: 1, wx: x, wz: z, phase: 0 }
+  g.targets = [t]
   return { g, t }
 }
 
@@ -88,6 +87,16 @@ test('aiming at a target and clicking kills it; the head pays 100 more; the kill
   expect(killPayload(head.g)).toEqual({ kills: 1, hs: 1, shots: 1, hits: 1, money: head.g.money })
 })
 
+test('the head sphere is the headshot zone: a shot at it is a headshot, at the torso it is not', async () => {
+  const { g, t } = arena(18)
+  const head = hitAt(g, ...(Object.values(pixelOf(g, t, true)) as [number, number]))
+  const body = hitAt(g, ...(Object.values(pixelOf(g, t, false)) as [number, number]))
+  expect([head.kind, head.head, body.kind, body.head]).toEqual(['target', true, 'target', false])
+  aimAt(g, pixelOf(g, t, true))
+  expect(fire(g)).toBe('hit')
+  expect([g.hs, g.feed[0]!.includes('HS')]).toEqual([1, true])
+})
+
 test('occlusion: a target directly behind a crate is not hit by a shot at that pixel, and the crate takes it', async () => {
   const open = arena(25)
   const p = pixelOf(open.g, open.t, false)
@@ -108,7 +117,6 @@ test('far targets pay more: 300 at 8 m up to 600 at 45 m', async () => {
 test('a shot at the sky or the ground misses and costs a round; the ground leaves dust that fades; both draw a tracer', async () => {
   const g = newGame(half, COLS, ROWS)
   g.crates = []
-  g.nextSpawn = 1e9
   const before = g.ammo
   aimAt(g, { x: 60, y: 4 })
   expect(fire(g)).toBe('miss') // sky: nothing to puff
@@ -123,54 +131,138 @@ test('a shot at the sky or the ground misses and costs a round; the ground leave
   expect([g.marks.length, g.tracer]).toEqual([0, undefined])
 })
 
-test('a target rises over 0.3 s, lives 1.5 to 3 s, then drops and is gone', async () => {
-  const g = newGame(half, COLS, ROWS)
-  g.crates = []
-  spawn(g, half) // ttl 1500 + 0.5 * 1500
-  const t = g.targets[0]!
-  expect(t.ttl >= 1500 && t.ttl <= 3000).toBe(true)
-  expect(standing(t)).toBe(0)
-  step(g, RISE_MS / 2, () => 0.99)
-  expect(Math.round(standing(t) * 100)).toBe(50)
-  step(g, RISE_MS, () => 0.99)
-  expect([standing(t), alive(t)]).toEqual([1, true])
-  step(g, t.ttl - t.age - 1, () => 0.99)
-  expect(alive(t)).toBe(true)
-  step(g, 1 + DROP_MS / 2, () => 0.99) // expired, half way down
-  expect([alive(t), Math.round(standing(t) * 100), g.targets.includes(t)]).toEqual([false, 50, true])
-  step(g, DROP_MS, () => 0.99)
-  expect(g.targets.includes(t)).toBe(false)
+/** Shoots the target `t` at its chest, if the shot lands (a crate may be in the way). */
+function shoot(g: Game, t: Target) {
+  const p = project(g, t.x, 1.1, t.z)!
+  aimAt(g, p)
+  g.cooldown = 0
+  g.ammo = g.weapon.mag
+  return fire(g)
+}
+
+test('there are always 3 live targets over a 60 s round with random shots, each shot target replaced', async () => {
+  for (const seed of [11, 12, 13]) {
+    const rng = seeded(seed)
+    const g = newGame(rng, COLS, ROWS, RIFLE)
+    expect(g.targets.filter(alive).length).toBe(MAX_TARGETS)
+    for (let ms = 0; ms < 60_000; ms += 33) {
+      if (rng() < 0.04) shoot(g, g.targets.filter(alive)[Math.floor(rng() * MAX_TARGETS)]!)
+      step(g, 33, rng)
+      expect(g.targets.filter(alive).length).toBe(MAX_TARGETS)
+    }
+    expect(g.kills > 5).toBe(true)
+  }
 })
 
-test('spawning is capped at 5 standing targets', async () => {
-  const g = newGame(seeded(5), COLS, ROWS)
-  for (let i = 0; i < 400; i++) {
-    step(g, 100, seeded(i))
-    expect(g.targets.filter(alive).length <= MAX_TARGETS).toBe(true)
+test('an unhit target walks: its position changes, at 1 to 1.6 m/s, facing the way it goes, with the stride swinging', async () => {
+  const rng = seeded(21)
+  const g = newGame(rng, COLS, ROWS, RIFLE)
+  const t = g.targets[0]!
+  const start = { x: t.x, z: t.z, phase: t.phase }
+  let [faces, moves] = [0, 0]
+  for (let ms = 0; ms < 20_000; ms += 33) {
+    const [x, z] = [t.x, t.z]
+    step(g, 33, rng)
+    const d = Math.hypot(t.x - x, t.z - z)
+    expect(d <= (1.6 * 33) / 1000 + 1e-9).toBe(true)
+    if (d > 0.01) {
+      moves++
+      const diff = Math.atan2(-(t.x - x), t.z - z) - t.yaw
+      if (Math.abs(diff - 2 * Math.PI * Math.round(diff / (2 * Math.PI))) < 0.6) faces++
+    }
+  }
+  expect(Math.hypot(t.x - start.x, t.z - start.z) > 1).toBe(true)
+  expect(t.phase).not.toBe(start.phase)
+  expect(moves > 200 && faces / moves > 0.8).toBe(true)
+  expect(g.targets.includes(t) && alive(t)).toBe(true) // never expires
+})
+
+test('a shot target falls for 0.4 s and is gone; a new one is in the view and the count is back to 3 within 0.5 s', async () => {
+  const rng = seeded(31)
+  const g = newGame(rng, COLS, ROWS, RIFLE)
+  g.crates = []
+  const t = g.targets[0]!
+  expect(shoot(g, t)).toBe('hit')
+  expect(alive(t)).toBe(false)
+  expect(g.targets.filter(alive).length).toBe(MAX_TARGETS - 1) // until the next step
+  for (let ms = 0; ms < 500; ms += 33) step(g, 33, rng)
+  expect(g.targets.includes(t)).toBe(false)
+  expect([g.targets.length, g.targets.filter(alive).length]).toEqual([MAX_TARGETS, MAX_TARGETS])
+  expect(standing(t)).toBe(Math.max(0, 1 - (t.dead ?? 0) / DROP_MS))
+})
+
+test('walkers stay in the view and never end inside a crate, over many rounds', async () => {
+  for (let seed = 1; seed <= 6; seed++) {
+    const rng = seeded(seed)
+    const g = newGame(rng, COLS, ROWS, RIFLE)
+    for (let ms = 0; ms < 40_000; ms += 100) {
+      step(g, 100, rng)
+      if (rng() < 0.1) shoot(g, g.targets.filter(alive)[0]!)
+      for (const t of g.targets) {
+        const p = project(g, t.x, 1, t.z)!
+        expect(t.z >= 8 && t.z <= 45 && p.x >= 0 && p.x < COLS).toBe(true)
+        expect(g.crates.some(c => t.x > c.x0 && t.x < c.x1 && t.z > c.z0 && t.z < c.z1)).toBe(false)
+      }
+    }
   }
 })
 
 test('the camera is fixed: the pointer at the edge does not move the world', async () => {
   const { g } = arena(25, 0, [wall])
   const a = Array.from(renderWorld(g).id)
-  g.t = 0
-  aimAt(g, { x: COLS - 1, y: 30 })
-  for (let i = 0; i < 100; i++) step(g, 33, half)
-  g.targets[0]!.age = RISE_MS + 100
+  for (const x of [0, COLS - 1, COLS / 2]) { aimAt(g, { x, y: 30 }); renderWorld(g) }
   expect(Array.from(renderWorld(g).id)).toEqual(a)
   expect('yaw' in g).toBe(false)
 })
 
-test('a target is shaded: a dark body, a lighter head, red when shot', async () => {
-  const { g, t } = arena(15)
+/** The pixels of target `t` in the id-buffer. */
+const pixelsOf = (g: Game, t: Target) => {
   const F = renderWorld(g)
-  const body = pixelOf(g, t, false)
-  const head = pixelOf(g, t, true)
+  const out: number[] = []
+  for (let i = 0; i < F.id.length; i++) if (F.id[i] === 100 + t.id) out.push(i)
+  return { F, out }
+}
+
+test('a target is ASCII-shaded in 3D: more than one ramp character across it, a lighter head, red when shot', async () => {
+  const { g, t } = arena(9)
+  const { F, out } = pixelsOf(g, t)
+  const glyphs = new Set(out.map(i => String.fromCharCode(F.gl[i]!)))
+  expect(out.length > 100).toBe(true)
+  expect(glyphs.size > 2).toBe(true)
+  expect([...glyphs].every(c => RAMP.includes(c) && c !== ' ')).toBe(true)
   const lum = (q: number) => (q >> 8) + ((q >> 4) & 15) + (q & 15)
-  expect(lum(F.pix[Math.floor(head.y) * F.w + Math.floor(head.x)]!) > lum(F.pix[(Math.floor(body.y) + 3) * F.w + Math.floor(body.x)]!)).toBe(true)
+  const head = out.filter(i => F.head[i])
+  const body = out.filter(i => !F.head[i])
+  expect(head.length > 8).toBe(true)
+  expect(Math.max(...head.map(i => lum(F.pix[i]!))) > Math.max(...body.map(i => lum(F.pix[i]!)))).toBe(true)
   t.dead = 10
-  const q = renderWorld(g).pix[Math.floor(head.y) * F.w + Math.floor(head.x)]!
+  const q = renderWorld(g).pix[head[0]!]!
   expect((q >> 8) > ((q >> 4) & 15) + 6).toBe(true) // red dominates
+})
+
+test('a target is built of solids: a head above a torso, arms and legs apart; it turns with its yaw and its limbs swing with the stride', async () => {
+  let apart = 0
+  for (let k = 0; k < 6; k++) {
+    const { g, t } = arena(6) // close, so the gaps between limbs are pixels wide
+    t.yaw = (k * Math.PI) / 3
+    const { F, out } = pixelsOf(g, t)
+    const rows = new Map<number, number[]>()
+    for (const i of out) rows.set(Math.floor(i / F.w), [...(rows.get(Math.floor(i / F.w)) ?? []), i % F.w])
+    const headRows = [...new Set(out.filter(i => F.head[i]).map(i => Math.floor(i / F.w)))]
+    const bodyTop = Math.min(...out.filter(i => !F.head[i]).map(i => Math.floor(i / F.w)))
+    expect(Math.max(...headRows) <= bodyTop + 2).toBe(true) // the head sits on the body
+    expect(Math.min(...headRows) < bodyTop).toBe(true)
+    // some row has two separate runs of target pixels: the legs (or the arms) with a gap between
+    if ([...rows.values()].some(xs => xs.sort((p, q) => p - q).some((x, k, a) => k > 0 && x - a[k - 1]! > 1))) apart++
+  }
+  expect(apart >= 2).toBe(true)
+  const { g, t } = arena(9)
+  const before = pixelsOf(g, t).out.join()
+  t.yaw = 1
+  expect(pixelsOf(g, t).out.join()).not.toBe(before) // turned
+  t.yaw = 0
+  t.phase = 1.2
+  expect(pixelsOf(g, t).out.join()).not.toBe(before) // mid-stride
 })
 
 test('the gun muzzle turns toward the pointer: right of the view the tip is further right, up it is higher', async () => {
@@ -186,6 +278,27 @@ test('the gun muzzle turns toward the pointer: right of the view the tip is furt
   aimAt(g, { x: 65, y: 110 }) // the ground, near
   const low = muzzleTip(g)!
   expect(up.y < low.y).toBe(true)
+})
+
+test('the barrel line passes the crosshair: for a 5x5 grid of pointers it ends within 1 cell of it, and the clamp is not hit', async () => {
+  const g = newGame(seeded(3), COLS, ROWS, RIFLE)
+  const k = camera(g)
+  let worst = 0
+  for (const fy of [0.1, 0.3, 0.5, 0.7, 0.9]) {
+    for (const fx of [0.1, 0.3, 0.5, 0.7, 0.9]) {
+      aimAt(g, { x: fx * COLS, y: fy * ROWS * 2 })
+      const { bore, tip } = barrel(g)
+      const f = gunPose(g).f
+      expect(Math.abs(Math.atan2(f[0], f[2])) < LIMITS.yaw - 0.01 && Math.abs(Math.asin(f[1])) < LIMITS.pitch - 0.01).toBe(true) // not clamped
+      const z = hitAt(g, g.aim!.x, g.aim!.y).t // the crosshair's distance
+      const m = (z - bore[2]) / (tip[2] - bore[2])
+      const p = [0, 1].map(a => bore[a]! + (tip[a]! - bore[a]!) * m)
+      const err = Math.max(Math.abs(k.cx + (p[0]! / z) * k.f - g.aim!.x), Math.abs(k.cy - (p[1]! / z) * k.f - g.aim!.y) / 2)
+      worst = Math.max(worst, err)
+      expect(err <= 1).toBe(true)
+    }
+  }
+  expect(worst < 0.05).toBe(true)
 })
 
 test('the gun is drawn in the bottom right, with shading (more than one color)', async () => {
@@ -204,6 +317,7 @@ test('the gun is drawn in the bottom right, with shading (more than one color)',
   expect(n > 300).toBe(true)
   expect(x0 >= COLS * 0.45 && y0 >= ROWS).toBe(true) // right of 45% of the width, below the middle
   expect(seen.size > 6).toBe(true)
+  expect(new Set([...F.gun.keys()].filter(i => F.gun[i]).map(i => F.gl[i])).size > 2).toBe(true) // Lambert to the ramp: several characters
 })
 
 test('weapons by name: ak47, m4a1s, mp5sd and m249 are automatic, awp is a slow bolt, deagle and unknown names are semi-automatic', async () => {
@@ -242,7 +356,6 @@ test('holding the button: an automatic weapon fires several shots over time; a s
 test('recoil: the muzzle kicks on fire, and recovers within 150 ms', async () => {
   const g = newGame(half, COLS, ROWS)
   g.crates = []
-  g.nextSpawn = 1e9
   aimAt(g, { x: 65, y: 100 })
   const rest = muzzleTip(g)!
   fire(g)
@@ -260,7 +373,6 @@ test('recoil: the muzzle kicks on fire, and recovers within 150 ms', async () =>
 test('a shot flashes at the muzzle tip and then it is gone', async () => {
   const g = newGame(half, COLS, ROWS)
   g.crates = []
-  g.nextSpawn = 1e9
   aimAt(g, { x: 65, y: 100 })
   fire(g)
   const tip = muzzleTip(g)!
@@ -271,19 +383,16 @@ test('a shot flashes at the muzzle tip and then it is gone', async () => {
   expect(G.pix[Math.round(tip.y) * G.w + Math.round(tip.x)]).not.toBe(pack(255, 255, 235))
 })
 
-test('every cell is a half block with a color and a backgroundColor; the sky and the ground differ', async () => {
+test('every cell is one ASCII character in one color and has no backgroundColor; the sky and the ground differ', async () => {
   const g = newGame(half, COLS, ROWS)
   const F = draw(g)
-  const hexRe = /^#[0-9a-f]{6}$/
-  let blocks = 0
-  for (let i = 0; i < F.col.length; i++) {
-    if (F.ch[i] !== '▀') continue
-    blocks++
-    expect(hexRe.test(F.col[i]!) && hexRe.test(F.bg[i]!)).toBe(true)
-  }
-  expect(blocks > COLS * (ROWS - 6)).toBe(true) // all but the HUD text
+  expect('bg' in F).toBe(false)
+  expect(F.ch.every(c => c.length === 1 && c >= ' ' && c <= '~')).toBe(true)
+  expect(F.col.every(c => /^#[0-9a-f]{6}$/.test(c))).toBe(true)
   expect(F.col[0]).not.toBe(F.col[(ROWS - 3) * COLS])
   expect(new Set(F.col).size > 10).toBe(true)
+  expect(new Set(F.ch).size > 8).toBe(true) // textured: sky dots, ground, planks, the ramp
+  expect(JSON.stringify(busyTree(136, 59)).includes('backgroundColor')).toBe(false)
 })
 
 test('at 0:00 a new round starts: new palette, crates, full magazine, clock 1:55; the weapon stays; the score carries', async () => {
@@ -298,7 +407,7 @@ test('at 0:00 a new round starts: new palette, crates, full magazine, clock 1:55
   expect(g.stops).toBe(PALETTES[0]!.stops)
   expect(g.stops).not.toBe(stops)
   expect([g.ammo, g.reserve, g.reloadLeft, g.t]).toEqual([20, 80, 0, 0])
-  expect([g.targets, g.marks]).toEqual([[], []])
+  expect([g.targets.filter(alive).length, g.targets.every(x => x.id > 3), g.marks]).toEqual([3, true, []]) // a fresh set of walkers
   expect(g.crates.length >= 6).toBe(true)
   expect([g.kills, g.hs, g.shots, g.hits, g.money]).toEqual([3, 1, 4, 3, 1500])
   expect(text(g)[0]).toContain('1:55')
@@ -343,10 +452,9 @@ test('the frame shows the HUD, and a gap crosshair at the pointer that goes away
   expect(t[ROWS - 1]).toContain(`${g.weapon.name}  ${g.ammo} / ${g.reserve}`)
   expect(t[ROWS - 1]).toContain('K 0  HS 0  ACC 0%')
   expect([t[5]![19], t[5]![21], t[4]![20], t[6]![20]]).toEqual(['-', '-', '|', '|'])
-  expect(t[5]![20]).toBe('▀') // the gap
   expect(draw(g).col[5 * COLS + 19]).toBe(hudColors(g.stops, g.t).cross)
   onPointer(g, { type: 'leave', x: 0, y: 0 } as never, () => {})
-  expect(text(g)[5]![19]).toBe('▀')
+  expect([text(g)[5]![19], text(g)[5]![21], text(g)[4]![20], text(g)[6]![20]]).not.toEqual(['-', '-', '|', '|'])
 })
 
 test('a seed repeats a round', async () => {
@@ -366,12 +474,12 @@ test('parseGun accepts a well-formed model, rejects bad ones; the built-in rifle
   expect(parseGun({ ...RIFLE, v: RIFLE.v.map(() => 2000) })).toBe(null)
 })
 
-// FNV-1a over everything a frame holds: glyphs, colors and background colors
+// FNV-1a over everything a frame holds: glyphs and colors
 function frameHash(g: Game) {
   const F = draw(g)
   let h = 0x811c9dc5
   const eat = (s: string) => { for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193) >>> 0 }
-  eat(F.ch.join('') + F.col.join('') + F.bg.join(''))
+  eat(F.ch.join('') + F.col.join(''))
   return h.toString(16)
 }
 
@@ -380,11 +488,42 @@ test('a seeded frame is the same frame, and it includes a target body', async ()
   const g = newGame(rng, COLS, ROWS, RIFLE)
   setAim(g, 65, 30)
   for (let i = 0; i < 40; i++) step(g, 100, rng)
-  if (!g.targets.some(alive)) { spawn(g, rng); g.targets[g.targets.length - 1]!.age = RISE_MS + 10 }
-  const t = g.targets.find(alive)!
   const F = renderWorld(g)
-  expect(F.id.includes(100 + t.id)).toBe(true)
-  expect(frameHash(g)).toBe('7d7833b9')
+  expect(g.targets.some(t => F.id.includes(100 + t.id))).toBe(true)
+  expect(frameHash(g)).toBe('b1e068b6')
+})
+
+test('a seeded frame shows a 3D target in ASCII: a sphere head, a torso, swinging arms and legs, in a ramp of characters', async () => {
+  const g = newGame(half, COLS, ROWS)
+  g.crates = []
+  const t: Target = { id: 99, x: 0, z: 7, yaw: 0.8, speed: 1, wx: 0, wz: 7, phase: 1.2 }
+  g.targets = [t]
+  const { F, out } = pixelsOf(g, t)
+  const rows = out.map(i => Math.floor(i / F.w) >> 1)
+  const cols = out.map(i => i % F.w)
+  const D = draw(g)
+  const crop: string[] = []
+  for (let y = Math.min(...rows) - 1; y <= Math.max(...rows) + 1; y++) {
+    crop.push('|' + D.ch.slice(y * D.cols + Math.min(...cols) - 2, y * D.cols + Math.max(...cols) + 3).join('') + '|')
+  }
+  expect(crop).toEqual([
+    '|    .          ..   |',
+    '|.        @#         |',
+    '|      .#@%#+.       |',
+    '|       +==:..       |',
+    '|.   %%*%%-----= .   |',
+    '| ._ %%.%%-----%=_  .|',
+    '|.,_%%.%%%-----%==,_ |',
+    '|_,_%..%%%-----%%=___|',
+    '|..%%..%%%-----%.==.,|',
+    '|__......%%+.,,,,__..|',
+    '|,,,_____%%++__...___|',
+    '|,,   ,,%%%%++__,,,,,|',
+    '|,,____%%..%%+___....|',
+    '|,...,,,%.,%%%+_____,|',
+    '|.........._%.,,,,,,,|',
+    '|,,,,,,,,,,....,,,...|',
+  ])
 })
 
 test('a frame at 130x60 with a 1500-triangle gun draws in under 16 ms, in under 4000 Text runs', async () => {
@@ -407,7 +546,7 @@ test('a frame at 130x60 with a 1500-triangle gun draws in under 16 ms, in under 
   const g = newGame(seeded(3), COLS, ROWS, mesh)
   setAim(g, 65, 30)
   for (let i = 0; i < 6; i++) spawn(g, seeded(i))
-  for (const x of g.targets) x.age = 500
+  for (const x of g.targets) x.phase = 1
   draw(g) // warm up and allocate the buffers
   const n = 40
   const start = performance.now()
@@ -420,7 +559,7 @@ test('a frame at 130x60 with a 1500-triangle gun draws in under 16 ms, in under 
   expect(count < 4000).toBe(true)
 })
 
-type El = { type: string; props?: { color?: string; backgroundColor?: string }; children: (El | string)[] }
+type El = { type: string; props?: { color?: string }; children: (El | string)[] }
 
 /** What the module returns for a busy frame at cols x rows: ticks spawn targets, then a click fires (a muzzle flash). */
 function busyTree(cols: number, rows: number) {
@@ -441,7 +580,7 @@ function busyTree(cols: number, rows: number) {
 
 /** The tree's rows of runs, as `estimate` takes them. */
 const runsOf = (tree: El) =>
-  (tree.children as El[]).map(row => (row.children as El[]).map(t => ({ c: t.props?.color ?? '', bg: t.props?.backgroundColor ?? '', text: (t.children as string[]).join('') })))
+  (tree.children as El[]).map(row => (row.children as El[]).map(t => ({ c: t.props?.color ?? '', text: (t.children as string[]).join('') })))
 
 for (const [cols, rows] of [[136, 59], [200, 70], [300, 90]] as const) {
   test(`a busy frame at ${cols}x${rows} serializes to at most ${BUDGET} characters, and the estimate is an upper bound`, async () => {
@@ -453,21 +592,23 @@ for (const [cols, rows] of [[136, 59], [200, 70], [300, 90]] as const) {
   })
 }
 
-test('the budget loop gives up color depth, then the second pixel, but never the frame; a tiny budget still draws every row', async () => {
+test('the budget loop gives up color depth, never the frame; a tiny budget still draws every row', async () => {
   const g = newGame(seeded(5), 136, 59, RIFLE)
   const [fine, coarse] = [fit(g, 1e9), fit(g, 1)]
   expect(fine.rows.length).toBe(59)
   expect(coarse.rows.length).toBe(59)
   expect(estimate(coarse.rows) < estimate(fine.rows)).toBe(true)
-  expect(coarse.rows.every(r => r.every(x => x.bg === '' || x.text !== '▀'.repeat(x.text.length)))).toBe(true) // one pixel per cell: no half blocks with a backgroundColor
+  expect(coarse.rows.every(r => r.map(x => x.text).join('').length === 136)).toBe(true)
 })
 
-test('adjacent cells of the same colors are one run, and a half block of one color is a full block with no backgroundColor', async () => {
+test('adjacent cells of one color are one run, and a blank takes the color of the run before it', async () => {
   const F = draw(newGame(half, 10, 2))
-  F.ch.fill('▀'); F.col.fill('#112233'); F.bg.fill('#112233')
-  expect(runs(F, 0)).toEqual([{ c: '#112233', bg: '', text: '█'.repeat(10) }])
-  F.bg[3] = '#445566'
-  expect(runs(F, 0).map(r => r.text)).toEqual(['███', '▀', '██████'])
+  F.ch.fill('#'); F.col.fill('#112233')
+  expect(runs(F, 0)).toEqual([{ c: '#112233', text: '#'.repeat(10) }])
+  F.col[3] = '#445566'
+  expect(runs(F, 0).map(r => r.text)).toEqual(['###', '#', '######'])
+  F.ch[3] = ' ' // no ink: it joins the run before it
+  expect(runs(F, 0).map(r => r.text)).toEqual(['### ######'])
 })
 
 test('mounted: /spin game opens the real range pane; pointer, key and ticks keep it mounted and change the frame', async ($, on) => {

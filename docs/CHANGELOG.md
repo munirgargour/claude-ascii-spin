@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0 - 2026-12-04
+
+- Changed: the range is drawn entirely in ASCII: one character and one color per cell, shaded by a brightness ramp with texture glyphs for crates, ground and sky (no half-block pixels, no backgroundColor).
+- Changed: targets are 3D people built from solids (head sphere, torso, arms, legs) with Lambert shading. Exactly 3 walk around at all times with a stride cycle, steering around crates; a hit one flashes, falls and is replaced within 0.5 s. The head sphere is the headshot zone.
+- Fixed: the gun now points where the cursor is. The toe-in offset is gone, the limits are wider, and the barrel line (not the grip) is solved through the aim point; over a 5x5 pointer grid it lands on the crosshair.
+- Verified: `claude plugin test .` 62 pass, 0 fail (`.atlas/evidence/2026-12-04_ascii-walkers_tests.txt`); validate passed; tsc clean; `fallow audit` warn only. Frames: 69k chars at 136x59. Not yet seen in a live session.
+
 ## 0.4.1 - 2026-12-04
 
 - Fixed: the range pane stayed blank because each frame's tree serialized to more than the engine's 100000-character cap at a real pane size (about 136x59). Every frame now keeps under a 90000-character budget, giving up color depth and then the second pixel per cell only when needed (79k chars at 136x59; 300x90 still fits).
