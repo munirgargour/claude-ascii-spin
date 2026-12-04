@@ -25,7 +25,7 @@ async function statuses($: Parameters<TestBody>[0], on: Parameters<TestBody>[1],
     return <Text>engine</Text>
   })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.command.run({ command: 'spin', args: 'game' } as Parameters<typeof $.command.run>[0])
+  await $.command.run({ command: 'spin', args: 'game', presentation: { isFullscreen: true, columns: 120 } } as Parameters<typeof $.command.run>[0])
   const ui = await $.ui.mount({ plugin: 'ascii-spin', component: 'Pane', requestId: 'range', surface: 'terminal', props })
   // NaN and Infinity are not JSON: the engine may refuse them before the hook sees them
   for (const p of payloads) await ui.post(p as never).catch(() => {})

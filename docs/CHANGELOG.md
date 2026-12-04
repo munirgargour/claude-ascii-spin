@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 - 2026-12-04
+
+- Verified: `claude plugin test .` 49 pass, 0 fail (`.atlas/evidence/2026-12-04_aim-range_tests.txt`); `claude plugin validate .` passed; tsc 5.7.3 clean; `fallow audit` warn only; the six shipped guns serialize to 53k-72k characters (limit 90k). Not yet seen in a live session.
+
+- Changed: `/spin game` is an aim-and-shoot range with a fixed camera: the crosshair follows the mouse, the gun model at the bottom right turns toward it, a click shoots. The pane opens at half the window's columns (the dock may clamp it). A terminal cannot lock the pointer, so it stays visible.
+- Changed: the range gets the gun as a decimated 3D mesh (`gunMesh` in `hooks/shapes.ts`: vertex clustering, 0..1023 quantized, at most 85000 characters) instead of drawn rows; with no gun loaded it falls back to a built-in rifle.
+
 ## 0.3.0 - 2026-12-04
 
 - Added: `/spin game` opens a first-person 3D firing range in a focused pane (`hooks/range.tsx`, `hooks/fps.ts`): the gun on the right, boxes and targets ahead, click to shoot, `r` reloads, Esc closes. The command only launches the pane and no longer sets the spinner shape; a `game` value stored by an earlier 0.2.0 build falls back to the default shape. The `playing` atom and the band game are removed. The last score stays on the status line after the pane closes.

@@ -2,8 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface as Engine, Register, Timer } from 'claude-code'
 
 import { gradientColor, randomPalette } from './palettes'
-import { addGun, COLS, GROUPS, MIN_ROWS, randomShape, renderFrame, renderTiled, ROWS, SHAPES } from './shapes'
-import type { Group, ShapeName } from './shapes'
+import { addGun, COLS, GROUPS, gunMesh, MIN_ROWS, randomShape, renderTiled, ROWS, SHAPES } from './shapes'
+import type { GunMesh, Group, ShapeName } from './shapes'
 
 // Empty frame = band hidden.
 const frame = atom({ plugin: 'ascii-spin', key: 'frame' } as const, [])
@@ -144,24 +144,12 @@ async function showPreview($: Engine) {
 }
 
 const RANGE = 'range'
-const GUN_ROWS = 14
-const GUN_MAX = { rows: 16, cols: 48 }
-// What the open range is given: drawn once per open, not per render.
-let range: { seed: number; gun: { name: string; rows: string[] } | null } | undefined
+// What the open range is given: chosen once per open, not per render.
+let range: { seed: number; gun: GunMesh | null } | undefined
 
-// A random loaded gun drawn muzzle-left and a little into the screen, blank rows and columns trimmed.
 function newRange() {
   const name = GROUPS.guns[Math.floor(Math.random() * GROUPS.guns.length)]
-  let gun = null
-  if (name) {
-    const all = renderFrame(name, Math.PI + 0.35, 0, GUN_ROWS)
-    const top = all.findIndex(r => r.trim())
-    const rows = top < 0 ? [] : all.slice(top, all.findLastIndex(r => r.trim()) + 1)
-    const left = Math.min(...rows.map(r => r.length - r.trimStart().length))
-    const right = Math.max(...rows.map(r => r.trimEnd().length))
-    gun = { name, rows: rows.slice(0, GUN_MAX.rows).map(r => r.slice(left, right).slice(0, GUN_MAX.cols)) }
-  }
-  return { seed: Math.floor(Math.random() * 2 ** 31), gun }
+  return { seed: Math.floor(Math.random() * 2 ** 31), gun: (name && gunMesh(name)) || null }
 }
 
 export const register: Register = on => {
@@ -199,8 +187,8 @@ export const register: Register = on => {
     } else if (arg === 'game' && secs === undefined) {
       // a launcher: the stored spinner shape stays as it was
       range = newRange()
-      await $.ui.open({ id: RANGE, title: 'ascii-spin range', focus: true, closeOnEscape: true })
-      return { text: 'Range open: click to shoot, r reloads, Esc closes.' }
+      await $.ui.open({ id: RANGE, title: 'ascii-spin range', columns: Math.floor(e.presentation.columns / 2), focus: true, closeOnEscape: true })
+      return { text: 'Range open: aim with the mouse, click to shoot (hold for automatic weapons), r reloads, Esc closes.' }
     } else if (secs !== undefined || (arg !== 'off' && !SHAPES.includes(arg))) {
       return { text: `Unknown choice "${e.args.trim()}". ${shapes} ${usage}` }
     }

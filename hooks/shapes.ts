@@ -603,6 +603,58 @@ export function layLevel(verts: Vec[]): { verts: Vec[]; length: number } {
   return { verts: verts.map(turn), length: hi - lo }
 }
 
+const LEVELED = new Map<ShapeName, { verts: Vec[]; tris: Mesh['tris']; length: number }>()
+
+/** A gun as the range receives it: muzzle at +x, vertices quantized to 0..1023 within min..max. */
+export type GunMesh = { name: string; lengthM: number; min: Vec; max: Vec; v: number[]; t: number[] }
+const GUN_CHARS = 85_000 // the range's props may serialize to 90000; keep headroom for the seed
+
+// Vertex clustering: snap points to an n-cell grid across the longest side, merge duplicates, drop collapsed triangles.
+function cluster({ verts, tris }: Mesh, n: number): Mesh {
+  const lo: Vec = [0, 1, 2].map(i => Math.min(...verts.map(p => p[i]!))) as Vec
+  const hi: Vec = [0, 1, 2].map(i => Math.max(...verts.map(p => p[i]!))) as Vec
+  const cell = Math.max(...[0, 1, 2].map(i => hi[i]! - lo[i]!)) / n || 1
+  const ids = new Map<string, number>()
+  const sum: Vec[] = []
+  const hits: number[] = []
+  const remap = verts.map(p => {
+    const key = [0, 1, 2].map(i => Math.floor((p[i]! - lo[i]!) / cell)).join()
+    let id = ids.get(key)
+    if (id === undefined) { id = sum.length; ids.set(key, id); sum.push([0, 0, 0]); hits.push(0) }
+    for (let i = 0; i < 3; i++) sum[id]![i]! += p[i]!
+    hits[id]!++
+    return id
+  })
+  const out = sum.map((s, i) => s.map(x => x / hits[i]!) as Vec)
+  const seen = new Set<string>()
+  const t: Mesh['tris'] = []
+  for (const tri of tris) {
+    const m = tri.map(i => remap[i]!) as [number, number, number]
+    if (m[0] === m[1] || m[1] === m[2] || m[0] === m[2]) continue
+    const key = [...m].sort((x, y) => x - y).join()
+    if (!seen.has(key)) { seen.add(key); t.push(m) }
+  }
+  return { verts: out, tris: t }
+}
+
+function quantize(name: string, lengthM: number, { verts, tris }: Mesh): GunMesh {
+  const min: Vec = [0, 1, 2].map(i => Math.min(...verts.map(p => p[i]!))) as Vec
+  const max: Vec = [0, 1, 2].map(i => Math.max(...verts.map(p => p[i]!))) as Vec
+  const q = (x: number, i: number) => Math.round(((x - min[i]!) / ((max[i]! - min[i]!) || 1)) * 1023)
+  return { name, lengthM, min, max, v: verts.flatMap(p => p.map((x, i) => q(x, i))), t: tris.flat() }
+}
+
+/** The named loaded gun, thinned to fit the range's props, or undefined when it is not loaded. Deterministic. */
+export function gunMesh(name: ShapeName): GunMesh | undefined {
+  const g = LEVELED.get(name)
+  if (!g) return undefined
+  let out = quantize(name, g.length, g)
+  for (let n = 96; JSON.stringify(out).length > GUN_CHARS && n > 2; n = Math.floor(n * 0.85)) {
+    out = quantize(name, g.length, cluster(g, n))
+  }
+  return out
+}
+
 /**
  * Adds a .glb gun as shape `name` in the guns group, spinning only about Y: a short one is held like the
  * handgun (muzzle up 40 degrees), a long one lies level like the knife and is drawn once, not tiled.
@@ -612,6 +664,7 @@ export function addGun(name: ShapeName, bytes: Uint8Array) {
   if (name in BUILDERS) return
   const { tris, verts } = parseGlb(bytes)
   const { verts: level, length } = layLevel(verts)
+  LEVELED.set(name, { verts: level, tris, length })
   const short = length < SHORT_GUN_M
   BUILDERS[name] = () => (short ? tiltZ(meshSamples({ verts: level, tris }), HANDGUN_TILT) : meshSamples({ verts: level, tris }))
   Y_ONLY.add(name)

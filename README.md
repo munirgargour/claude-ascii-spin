@@ -26,7 +26,7 @@ claude plugin install ascii-spin --marketplace munirgargour/claude-ascii-spin
 | `/spin <shape>` | Switches shape and plays a 3-second preview |
 | `/spin random [seconds]` | Switches to a different random shape every so many seconds while Claude works (default 10, from 1 to 3600) |
 | `/spin random base [seconds]` / `/spin random guns [seconds]` | The same, picking only from the base shapes or only from the gun models |
-| `/spin game` | Opens a first-person firing range in a focused pane: a gun on the right (a random one of the loaded guns), boxes and targets in 3D ahead. Click to shoot, `r` reloads, Esc closes it. It does not change the spinner shape |
+| `/spin game` | Opens a first-person firing range in a focused pane that docks as wide as the dock allows (half the window requested). The camera is fixed: the crosshair follows the mouse, a 3D model of a random loaded gun sits at the bottom right and turns to point where you aim, and a click shoots (hold for automatic weapons). `r` reloads, Esc closes it. A terminal cannot lock or hide the pointer, so it stays visible. It does not change the spinner shape |
 | `/spin underlay on` / `off` | In the fullscreen layout, draws the shape across the whole window, behind the conversation, instead of in the band above the prompt (see Size) |
 | `/spin off` | Turns it off |
 

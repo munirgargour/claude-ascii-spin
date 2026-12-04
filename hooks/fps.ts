@@ -1,49 +1,61 @@
 import { gradientColor, PALETTES } from './palettes'
 
-// The pure side of the `/spin game` range: a fixed eye at 1.6 m looking down +z over crates and pop-up
-// targets, drawn per cell with a z-buffer and an id-buffer. Randomness is a parameter, so tests drive it
-// without mounting. The surface module (range.tsx) adds input, the gun, the HUD and the composition.
+// The pure side of the `/spin game` range: a fixed eye at 1.6 m looking down +z (a little downward), over
+// crates and pop-up targets, ray-cast per pixel and shown two pixels to a cell ('▀': color = top pixel,
+// backgroundColor = bottom pixel). Randomness is a parameter, so tests drive it without mounting. The
+// surface module (range.tsx) adds input, the gun, the HUD and the composition.
 
 export type Rng = () => number
-export type Weapon = { name: string; mag: number; reserve: number }
-export type Gun = { name: string; rows: string[] }
+/** The gun model the hooks module sends: `v` is x,y,z ints 0..1023 quantized within min..max, +x is the muzzle. */
+export type GunMesh = { name: string; lengthM: number; min: number[]; max: number[]; v: number[]; t: number[] }
+/** `gap`: ms between shots; `auto`: holding the button keeps firing. */
+export type Weapon = { name: string; mag: number; reserve: number; gap: number; auto: boolean }
 export type Crate = { x0: number; x1: number; z0: number; z1: number; h: number; hue: number }
 /** `dead`: ms since it was shot (it is dropping); absent while it is up or expiring on its own. */
 export type Target = { id: number; x: number; z: number; age: number; ttl: number; dead?: number }
-/** A short-lived mark: at a screen cell, or (with `w`) at a world point that is re-projected each frame. */
-export type Mark = { x: number; y: number; ch: string; ttl: number; w?: [number, number, number] }
+/** `hit`: a marker at pixel (x, y); `dust`: a puff at the world point `w`, re-projected each frame. */
+export type Mark = { kind: 'hit' | 'dust'; x: number; y: number; ttl: number; w?: [number, number, number] }
 export type Frame = {
   cols: number
   rows: number
-  ch: string[]
-  col: string[]
-  depth: Float32Array // camera depth of the nearest crate or target in the cell; Infinity = none
+  w: number // pixels across: one per cell
+  h: number // pixels down: two per cell row
+  pix: Int32Array // quantized color of each pixel
+  depth: Float32Array // camera depth of the nearest crate or target in the pixel; Infinity = none
   id: Int32Array // 0 = nothing hittable, 1.. = crate index + 1, TARGET_ID + n = target n
-  head: Uint8Array // 1 = the cell is a target's head
-  dx: Float32Array // per column: world ray direction
-  dz: Float32Array
+  head: Uint8Array // 1 = the pixel is a target's head
+  gun: Uint8Array // 1 = the pixel belongs to the gun
+  gz: Float32Array // the gun's z-buffer
+  ch: string[] // per cell
+  col: string[]
+  bg: string[]
 }
 export type Game = {
   cols: number
   rows: number
   t: number // ms since the round began
   stops: string[] // this round's palette
-  lut: string[] // HUES x LEVELS colors of that palette, from bright to dim
+  fog: number[] // rgb: the distance fog, tinted by the palette
+  horizon: number[] // rgb of the sky at the horizon
+  woods: number[][] // HUES crate colors: wood tinted by the palette
   weapon: Weapon
-  gun: Gun | null
+  gun: GunMesh | null // null = the built-in rifle
   ammo: number
   reserve: number
   reloadLeft: number // ms until the magazine is full again; 0 = not reloading
   kick: number // ms of recoil left
+  cooldown: number // ms until the weapon can fire again
+  held: boolean // the fire button is down
   nextSpawn: number // ms
   nextId: number
-  yaw: number // radians
   still: boolean // motion reduced
   crates: Crate[]
   targets: Target[]
   marks: Mark[]
+  tracer?: { w: [number, number, number]; ttl: number }
   feed: string[]
-  cross?: { x: number; y: number }
+  cross?: { x: number; y: number } // the pointer's cell; absent while it is outside
+  aim?: { x: number; y: number } // the pointer in pixels
   frame?: Frame
   kills: number
   hs: number
@@ -52,29 +64,40 @@ export type Game = {
   money: number
 }
 export type Shot = 'hit' | 'miss' | 'idle'
-export type Hit = { kind: 'none' | 'crate' | 'target'; crate?: Crate; target?: Target; head: boolean }
+export type Hit = {
+  kind: 'none' | 'ground' | 'crate' | 'target'
+  crate?: Crate
+  target?: Target
+  head: boolean
+  t: number // ray parameter (= camera depth) of the hit, or FAR_T when it hits nothing
+  w: [number, number, number] // the world point
+}
 
-const WEAPONS: Weapon[] = [
-  { name: 'AK-47', mag: 30, reserve: 90 },
-  { name: 'M4A1-S', mag: 20, reserve: 80 },
-  { name: 'AWP', mag: 5, reserve: 30 },
-  { name: 'Desert Eagle', mag: 7, reserve: 35 },
-  { name: 'MP5-SD', mag: 30, reserve: 120 },
-]
+const WEAPONS: Record<string, Weapon> = {
+  ak47: { name: 'AK-47', mag: 30, reserve: 90, gap: 100, auto: true },
+  m4a1s: { name: 'M4A1-S', mag: 20, reserve: 80, gap: 90, auto: true },
+  mp5sd: { name: 'MP5-SD', mag: 30, reserve: 120, gap: 75, auto: true },
+  m249: { name: 'M249', mag: 100, reserve: 200, gap: 80, auto: true },
+  awp: { name: 'AWP', mag: 5, reserve: 30, gap: 1450, auto: false },
+  deagle: { name: 'Desert Eagle', mag: 7, reserve: 35, gap: 250, auto: false },
+}
 
 export const ROUND_MS = 115_000 // the round clock starts at 1:55
 export const RELOAD_MS = 2000
-const KICK_MS = 120
+export const KICK_MS = 150
 export const RISE_MS = 300
 export const DROP_MS = 250
 export const MAX_TARGETS = 5
 const EYE = 1.6
-const MAX_YAW = (25 * Math.PI) / 180
+const FAR_T = 30 // where an aim ray that hits nothing is taken to end
 const TARGET_ID = 100
-const TARGET_W = 1 // metres
+const PITCH = (4 * Math.PI) / 180 // the view looks a little downward
+const SP = Math.sin(PITCH)
+const CP = Math.cos(PITCH)
 const TARGET_H = 2.2
 const HUES = 8
-const LEVELS = 8
+const QB = 5 // bits per channel kept: same-color runs merge into one Text
+const SH = 8 - QB
 
 const pick = <T,>(list: T[], rng: Rng): T => list[Math.floor(rng() * list.length)]!
 const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v)
@@ -82,17 +105,18 @@ const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi 
 // --- colors
 
 const channels = (hex: string) => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16))
-const shade = (hex: string, k: number) => `#${channels(hex).map(c => Math.round(c * k).toString(16).padStart(2, '0')).join('')}`
+const mix = (a: number[], b: number[], k: number) => a.map((c, i) => c + (b[i]! - c) * k)
+const c8 = (v: number) => (v < 0 ? 0 : v > 255 ? 255 : v | 0)
 
-function makeLut(stops: string[]): string[] {
-  const out: string[] = []
-  for (let h = 0; h < HUES; h++) for (let l = 0; l < LEVELS; l++) out.push(shade(gradientColor(stops, h / HUES), 1 - l * 0.12))
-  return out
+/** Quantizes a color (channels 0-255) to a small integer; hex() gives it back. */
+export const pack = (r: number, g: number, b: number) => ((c8(r) >> SH) << (2 * QB)) | ((c8(g) >> SH) << QB) | (c8(b) >> SH)
+
+const hexes: string[] = []
+const full = (v: number) => Math.round((v * 255) / ((1 << QB) - 1)).toString(16).padStart(2, '0')
+function hex(q: number): string {
+  const m = (1 << QB) - 1
+  return (hexes[q] ??= `#${full(q >> (2 * QB))}${full((q >> QB) & m)}${full(q & m)}`)
 }
-
-/** Hue 0-7 of the round's palette at brightness level 0 (full) to 7 (dim). */
-const tone = (g: Pick<Game, 'lut'>, hue: number, level: number) =>
-  g.lut[(hue % HUES) * LEVELS + clamp(Math.floor(level), 0, LEVELS - 1)]!
 
 // --- the round
 
@@ -112,60 +136,69 @@ function makeCrates(rng: Rng): Crate[] {
 
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '')
 
-/** With a gun model the weapon is that gun (stats of the matching built-in, else the AK-47's); else random. */
-function weaponFor(gun: Gun | null, rng: Rng): Weapon {
-  if (!gun) return pick(WEAPONS, rng)
-  const k = norm(gun.name)
-  return { ...(WEAPONS.find(w => k.includes(norm(w.name))) ?? WEAPONS[0]!), name: gun.name }
+/** The weapon a gun model is, by its name; an unknown name is a semi-automatic. No model: the built-in AK-47. */
+function weaponFor(name: string | undefined): Weapon {
+  const k = norm(name ?? 'ak47')
+  const key = Object.keys(WEAPONS).find(w => k.includes(w))
+  return key ? { ...WEAPONS[key]! } : { name: name ?? 'ak47', mag: 20, reserve: 60, gap: 200, auto: false }
 }
 
-/** What a round resets: the clock, the world, a weapon and palette, a full magazine. */
-function freshRound(rng: Rng, gun: Gun | null) {
-  const weapon = weaponFor(gun, rng)
+/** What a round resets: the clock, the world, the palette, a full magazine. */
+function freshRound(rng: Rng, gun: GunMesh | null) {
+  const weapon = weaponFor(gun?.name)
   const stops = pick(PALETTES, rng).stops
+  const woods = Array.from({ length: HUES }, (_, i) => mix([158, 106, 60], channels(gradientColor(stops, i / HUES)), 0.22))
+  const fog = mix(channels(gradientColor(stops, 0.15)), [218, 218, 228], 0.55)
   return {
-    t: 0, stops, lut: makeLut(stops), weapon, ammo: weapon.mag, reserve: weapon.reserve, reloadLeft: 0, kick: 0, nextSpawn: 300,
-    crates: makeCrates(rng), targets: [] as Target[], marks: [] as Mark[],
+    t: 0, stops, woods, fog, horizon: mix(fog, [255, 255, 255], 0.12), weapon, ammo: weapon.mag,
+    reserve: weapon.reserve, reloadLeft: 0, kick: 0, cooldown: 0, nextSpawn: 300, crates: makeCrates(rng), targets: [] as Target[],
+    marks: [] as Mark[], tracer: undefined,
   }
 }
 
-export function newGame(rng: Rng = Math.random, cols = 80, rows = 24, gun: Gun | null = null): Game {
-  return {
-    cols, rows, gun, nextId: 1, yaw: 0, still: false, ...freshRound(rng, gun), feed: [], kills: 0, hs: 0, shots: 0, hits: 0, money: 800,
-  }
+export function newGame(rng: Rng = Math.random, cols = 80, rows = 24, gun: GunMesh | null = null): Game {
+  return { cols, rows, gun, held: false, nextId: 1, still: false, ...freshRound(rng, gun), feed: [], kills: 0, hs: 0, shots: 0, hits: 0, money: 800 }
 }
 
 /** Kill money by distance: 300 at 8 m up to 600 at 45 m, rounded to 10. */
 export const bounty = (z: number) => Math.round((300 + 300 * clamp((z - 8) / 37, 0, 1)) / 10) * 10
 
-// --- camera
+// --- camera: pixels; the eye is at (0, EYE, 0)
 
-function camera(g: Pick<Game, 'cols' | 'rows' | 'yaw'>) {
-  const f = g.cols * 0.72 // ~70 degrees across
-  return { f, fy: f / 2, cx: g.cols / 2, hy: g.rows * 0.45, c: Math.cos(g.yaw), s: Math.sin(g.yaw) } // a cell is ~2x taller than wide
-}
+/** Focal length (about 70 degrees across) and the centre in pixels. */
+export const camera = (g: Pick<Game, 'cols' | 'rows'>) => ({ f: g.cols * 0.72, cx: g.cols / 2, cy: g.rows })
 
-/** A world point on screen: cell column/row, camera depth, and cells per metre across; null if behind the eye. */
-export function project(g: Pick<Game, 'cols' | 'rows' | 'yaw'>, x: number, y: number, z: number) {
+/** A world point on screen in pixels, with camera depth and pixels per metre; null if behind the eye. */
+export function project(g: Pick<Game, 'cols' | 'rows'>, x: number, y: number, z: number) {
   const k = camera(g)
-  const zc = x * k.s + z * k.c
+  const ry = y - EYE
+  const zc = -SP * ry + CP * z
   if (zc < 0.1) return null
-  return { x: k.cx + ((x * k.c - z * k.s) / zc) * k.f, y: k.hy + ((EYE - y) / zc) * k.fy, z: zc, scale: k.f / zc }
+  return { x: k.cx + (x / zc) * k.f, y: k.cy - ((CP * ry + SP * z) / zc) * k.f, z: zc, scale: k.f / zc }
 }
 
-/** The world ray through the centre of a cell (the eye is at (0, EYE, 0)); its camera depth is its length. */
-function rayThrough(g: Pick<Game, 'cols' | 'rows' | 'yaw'>, x: number, y: number) {
+/** The world ray through a pixel position; its parameter is the camera depth. */
+function rayAt(g: Pick<Game, 'cols' | 'rows'>, px: number, py: number): [number, number, number] {
   const k = camera(g)
-  const xc = (x + 0.5 - k.cx) / k.f
-  return { dx: xc * k.c + k.s, dy: -(y + 0.5 - k.hy) / k.fy, dz: k.c - xc * k.s }
+  const u = (px - k.cx) / k.f
+  const v = -(py - k.cy) / k.f
+  return [u, v * CP - SP, v * SP + CP]
 }
 
-// --- crates
+// --- the ray cast: one nearest hit, no allocation
 
-let hitT = 0 // the last cast's nearest hit: ray parameter (= camera depth) and face (0 side, 1 top, 2 front)
-let hitFace = 0
+const NONE = 0
+const GROUND = 1
+const CRATE = 2
+const TARGET = 3
+const H = { kind: NONE, t: Infinity, ci: -1, ti: -1, head: false, nx: 0, ny: 1, nz: 0 } // the last trace's nearest hit
+const D = { x: 0, y: 0, z: 0, ix: 0, iy: 0, iz: 0 } // the ray being traced
+const slabs = { tn: 0, tf: 0, face: 0 } // the running entry/exit of the box being tested, and its entry face
 
-const slabs = { tn: 0, tf: 0, face: 0 } // the running entry/exit of the crate being tested, and its entry face
+const setRay = (dx: number, dy: number, dz: number) => {
+  D.x = dx; D.y = dy; D.z = dz
+  D.ix = 1 / (dx || 1e-9); D.iy = 1 / (dy || 1e-9); D.iz = 1 / (dz || 1e-9)
+}
 
 /** Narrows the running interval by one axis' pair of plane hits; a later entry becomes the face. */
 function slab(a: number, b: number, face: number) {
@@ -175,30 +208,79 @@ function slab(a: number, b: number, face: number) {
   if (hi < slabs.tf) slabs.tf = hi
 }
 
-/** The nearest crate a ray from the eye meets (index, or -1); sets hitT and hitFace. Slab test, no allocation. */
-function cast(crates: Crate[], dx: number, dy: number, dz: number): number {
-  const ix = 1 / (dx || 1e-9)
-  const iy = 1 / (dy || 1e-9)
-  const iz = 1 / (dz || 1e-9)
-  let best = -1
-  let bt = Infinity
-  let bf = 0
+/** Does the ray meet the box before the current nearest hit? Sets slabs.tn / slabs.face. */
+function box(x0: number, x1: number, y0: number, y1: number, z0: number, z1: number): boolean {
+  slabs.tn = -Infinity
+  slabs.tf = Infinity
+  slabs.face = 0
+  slab(x0 * D.ix, x1 * D.ix, 0)
+  slab((y0 - EYE) * D.iy, (y1 - EYE) * D.iy, 1)
+  slab(z0 * D.iz, z1 * D.iz, 2)
+  return slabs.tn <= slabs.tf && slabs.tn > 0 && slabs.tn < H.t
+}
+
+/** Records the box hit just found as the nearest, with its face normal. */
+function takeBox(kind: number, ci: number, ti: number) {
+  H.kind = kind; H.t = slabs.tn; H.ci = ci; H.ti = ti; H.head = false
+  H.nx = slabs.face === 0 ? -Math.sign(D.x) : 0
+  H.ny = slabs.face === 1 ? -Math.sign(D.y) : 0
+  H.nz = slabs.face === 2 ? -Math.sign(D.z) : 0
+}
+
+function castCrates(crates: Crate[]) {
   for (let i = 0; i < crates.length; i++) {
     const c = crates[i]!
-    slabs.tn = -Infinity
-    slabs.tf = Infinity
-    slabs.face = 0
-    slab(c.x0 * ix, c.x1 * ix, 0)
-    slab(-EYE * iy, (c.h - EYE) * iy, 1)
-    slab(c.z0 * iz, c.z1 * iz, 2)
-    if (slabs.tn <= slabs.tf && slabs.tn > 0 && slabs.tn < bt) { bt = slabs.tn; best = i; bf = slabs.face }
+    if (box(c.x0, c.x1, 0, c.h, c.z0, c.z1)) takeBox(CRATE, i, -1)
   }
-  hitT = bt
-  hitFace = bf
-  return best
+}
+
+/** The head: a sphere of 0.2 m. */
+function castHead(cx: number, cy: number, cz: number, ti: number) {
+  const ox = -cx
+  const oy = EYE - cy
+  const oz = -cz
+  const a = D.x * D.x + D.y * D.y + D.z * D.z
+  const b = ox * D.x + oy * D.y + oz * D.z
+  const disc = b * b - a * (ox * ox + oy * oy + oz * oz - 0.04)
+  if (disc < 0) return
+  const t = (-b - Math.sqrt(disc)) / a
+  if (t <= 0 || t >= H.t) return
+  H.kind = TARGET; H.t = t; H.ci = -1; H.ti = ti; H.head = true
+  H.nx = (t * D.x - cx) / 0.2; H.ny = (EYE + t * D.y - cy) / 0.2; H.nz = (t * D.z - cz) / 0.2
+}
+
+/** A humanoid: legs, a torso and a head, sunk by `oy` while it rises or drops. */
+function castTargets(targets: Target[]) {
+  for (let i = 0; i < targets.length; i++) {
+    const t = targets[i]!
+    if (Math.abs((D.x / D.z) * t.z - t.x) > 0.5) continue // the ray passes more than a body's width off it
+    const oy = -(1 - standing(t)) * TARGET_H
+    if (box(t.x - 0.17, t.x + 0.17, oy, oy + 0.8, t.z - 0.12, t.z + 0.12)) takeBox(TARGET, -1, i)
+    if (box(t.x - 0.28, t.x + 0.28, oy + 0.8, oy + 1.5, t.z - 0.14, t.z + 0.14)) takeBox(TARGET, -1, i)
+    castHead(t.x, oy + 1.72, t.z, i)
+  }
+}
+
+function trace(g: Game, dx: number, dy: number, dz: number) {
+  setRay(dx, dy, dz)
+  H.kind = NONE; H.t = Infinity; H.ci = -1; H.ti = -1; H.head = false
+  if (dy < 0) { H.kind = GROUND; H.t = -EYE / dy; H.nx = 0; H.ny = 1; H.nz = 0 }
+  castCrates(g.crates)
+  castTargets(g.targets)
 }
 
 const inCrate = (g: Game, x: number, z: number) => g.crates.some(c => x >= c.x0 - 0.5 && x <= c.x1 + 0.5 && z >= c.z0 - 0.5 && z <= c.z1 + 0.5)
+
+/** What the ray through a pixel position meets, nearest first. */
+export function hitAt(g: Game, px: number, py: number): Hit {
+  const [dx, dy, dz] = rayAt(g, px, py)
+  trace(g, dx, dy, dz)
+  const t = H.kind === NONE ? FAR_T : Math.min(H.t, 80)
+  const kinds = ['none', 'ground', 'crate', 'target'] as const
+  return {
+    kind: kinds[H.kind]!, crate: g.crates[H.ci], target: g.targets[H.ti], head: H.head, t, w: [dx * t, EYE + dy * t, dz * t],
+  }
+}
 
 // --- targets
 
@@ -216,10 +298,124 @@ export function spawn(g: Game, rng: Rng = Math.random): void {
     const x = (rng() * 2 - 1) * z * 0.6
     if (inCrate(g, x, z)) continue
     // most spawns are in the open; some are left behind a crate so the player has to move around
-    if (i < 5 && cast(g.crates, x, 1 - EYE, z) >= 0 && hitT < 1 && rng() < 0.7) continue
+    if (i < 5 && behindCrate(g, x, z) && rng() < 0.7) continue
     g.targets.push({ id: g.nextId++, x, z, age: 0, ttl: 1500 + rng() * 1500 })
     return
   }
+}
+
+function behindCrate(g: Game, x: number, z: number) {
+  setRay(x, 1 - EYE, z)
+  H.t = 1 // the point itself is at ray parameter 1
+  H.ci = -1
+  castCrates(g.crates)
+  return H.ci >= 0
+}
+
+// --- shading: each sets R, G, B (0-255)
+
+let R = 0
+let G = 0
+let B = 0
+const SUN = (() => { const l = Math.hypot(-0.35, 0.35, 0.87); return { x: -0.35 / l, y: 0.35 / l, z: 0.87 / l } })()
+const SOFT = [[0, 0, 0], [0.07, 0.02, -0.07], [-0.07, -0.02, 0.07]] as const // light directions for the soft shadow
+
+function hash(a: number, b = 0) {
+  let h = Math.imul(a | 0, 374761393) ^ Math.imul(b | 0, 668265263)
+  h = Math.imul(h ^ (h >>> 13), 1274126177)
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296
+}
+
+function skyColor(g: Game, dx: number, dy: number, dz: number) {
+  const len = Math.sqrt(dx * dx + dy * dy + dz * dz)
+  const k = Math.sqrt(clamp((dy / len) * 2.4, 0, 1))
+  const [fr, fg, fb] = g.horizon
+  R = fr! + (58 - fr!) * k
+  G = fg! + (104 - fg!) * k
+  B = fb! + (190 - fb!) * k
+  const c = (dx * SUN.x + dy * SUN.y + dz * SUN.z) / len
+  if (c > 0.9993) { R = 255; G = 246; B = 214 } else if (c > 0.97) {
+    const w = ((c - 0.97) / 0.03) ** 2 * 70
+    R += w; G += w * 0.8; B += w * 0.5
+  }
+}
+
+/** Can a ground point be in a crate's shadow at all? The sun is up-left in front, so shadows fall right and toward the eye. */
+const mayShade = (c: Crate, x: number, z: number) => x > c.x0 - 0.5 && x < c.x1 + c.h * 1.1 + 0.5 && z < c.z1 + 0.5 && z > c.z0 - c.h * 2.6 - 0.5
+
+/** Does a ray from a ground point along (sx, sy, sz) meet the crate? */
+function blocks(c: Crate, x: number, z: number, sx: number, sy: number, sz: number) {
+  const ix = 1 / (sx || 1e-9)
+  const iz = 1 / (sz || 1e-9)
+  const a = (c.x0 - x) * ix
+  const b = (c.x1 - x) * ix
+  const e = (c.z0 - z) * iz
+  const f = (c.z1 - z) * iz
+  const out = Math.min(Math.max(a, b), Math.max(e, f), c.h / sy)
+  return Math.max(Math.min(a, b), Math.min(e, f)) <= out && out > 0
+}
+
+/** The fraction of the sun that reaches a ground point: 3 light directions against the crates. */
+function sunReach(g: Game, x: number, z: number) {
+  let lit = 3
+  let mask = 0
+  for (const c of g.crates) {
+    if (!mayShade(c, x, z)) continue
+    for (let k = 0; k < 3; k++) {
+      if (mask & (1 << k) || !blocks(c, x, z, SUN.x + SOFT[k]![0], SUN.y + SOFT[k]![1], SUN.z + SOFT[k]![2])) continue
+      mask |= 1 << k
+      lit -= 1
+    }
+  }
+  return lit / 3
+}
+
+function groundColor(g: Game, x: number, z: number) {
+  const n = 0.92 + 0.1 * hash(Math.floor(x * 2), Math.floor(z * 2)) + 0.06 * hash(Math.floor(x / 5), Math.floor(z / 5))
+  const l = (0.38 + SUN.y * 0.6 * sunReach(g, x, z)) * n
+  R = 192 * l; G = 174 * l; B = 141 * l
+}
+
+/** Edge distance of a crate face point: planks have a darker frame. */
+function nearEdge(c: Crate, face: number, u: number, v: number) {
+  const eu = face === 0 ? Math.min(u - c.z0, c.z1 - u) : Math.min(u - c.x0, c.x1 - u)
+  const ev = face === 1 ? Math.min(v - c.z0, c.z1 - v) : Math.min(v, c.h - v)
+  return Math.min(eu, ev) < 0.07
+}
+
+/** Wood planks: a horizontal board every 0.22 m with seams, grain, per-board tone and a frame. */
+function crateColor(g: Game, ci: number, face: number, x: number, y: number, z: number) {
+  const c = g.crates[ci]!
+  const u = face === 0 ? z : x
+  const v = face === 1 ? z : y
+  const pv = v / 0.22
+  const k = Math.floor(pv)
+  const f = pv - k
+  const tone = (0.86 + 0.28 * hash(k, ci)) * (1 + 0.06 * Math.sin(u * 9 + k * 5.3)) * (f < 0.07 ? 0.55 : 1) * (nearEdge(c, face, u, v) ? 0.72 : 1)
+  const wood = g.woods[c.hue]!
+  const diffuse = Math.max(0, H.nx * SUN.x + H.ny * SUN.y + H.nz * SUN.z)
+  const l = (0.42 + 0.16 * Math.max(0, H.ny) + 0.62 * diffuse) * tone
+  R = wood[0]! * l; G = wood[1]! * l; B = wood[2]! * l
+}
+
+/** Target colors: a dark body, a lighter head, red once shot. */
+function targetColor(g: Game) {
+  const t = g.targets[H.ti]!
+  const diffuse = Math.max(0, H.nx * SUN.x + H.ny * SUN.y + H.nz * SUN.z)
+  const l = 0.5 + 0.2 * Math.max(0, H.ny) + 0.55 * diffuse
+  const [r, gg, b] = t.dead !== undefined ? [230, 36, 36] : H.head ? [226, 184, 150] : [46, 52, 64]
+  R = r! * l; G = gg! * l; B = b! * l
+}
+
+/** The color of the last trace's hit (or the sky), fogged by distance. */
+function shade(g: Game, dx: number, dy: number, dz: number) {
+  if (H.kind === NONE) return skyColor(g, dx, dy, dz)
+  const t = H.t
+  if (H.kind === GROUND) groundColor(g, t * dx, t * dz)
+  else if (H.kind === CRATE) crateColor(g, H.ci, H.nx ? 0 : H.ny ? 1 : 2, t * dx, EYE + t * dy, t * dz)
+  else targetColor(g)
+  const k = 1 - Math.exp(-t * 0.02)
+  R += (g.fog[0]! - R) * k; G += (g.fog[1]! - G) * k; B += (g.fog[2]! - B) * k
 }
 
 // --- render
@@ -228,138 +424,66 @@ function frameFor(g: Game): Frame {
   let f = g.frame
   if (!f || f.cols !== g.cols || f.rows !== g.rows) {
     const n = g.cols * g.rows
+    const p = n * 2
     f = g.frame = {
-      cols: g.cols, rows: g.rows, ch: new Array<string>(n).fill(' '), col: new Array<string>(n).fill(''),
-      depth: new Float32Array(n), id: new Int32Array(n), head: new Uint8Array(n), dx: new Float32Array(g.cols), dz: new Float32Array(g.cols),
+      cols: g.cols, rows: g.rows, w: g.cols, h: g.rows * 2, pix: new Int32Array(p), depth: new Float32Array(p), id: new Int32Array(p),
+      head: new Uint8Array(p), gun: new Uint8Array(p), gz: new Float32Array(p), ch: new Array<string>(n).fill('▀'),
+      col: new Array<string>(n).fill(''), bg: new Array<string>(n).fill(''),
     }
   }
   return f
 }
 
-const FACE = ['▒', '░', '▓'] as const // side, top, front
-
-/** The world ray direction of each column. */
-function columnRays(g: Game, F: Frame, k: ReturnType<typeof camera>) {
-  for (let x = 0; x < g.cols; x++) {
-    const xc = (x + 0.5 - k.cx) / k.f
-    F.dx[x] = xc * k.c + k.s
-    F.dz[x] = k.c - xc * k.s
-  }
+function pixelOut(g: Game, F: Frame, i: number, dx: number, dy: number, dz: number) {
+  shade(g, dx, dy, dz)
+  F.pix[i] = pack(R, G, B)
+  const solid = H.kind === CRATE || H.kind === TARGET
+  F.depth[i] = solid ? H.t : Infinity
+  const target = H.kind === TARGET ? g.targets[H.ti]! : undefined
+  F.id[i] = H.kind === CRATE ? H.ci + 1 : target && alive(target) ? TARGET_ID + target.id : 0
+  F.head[i] = target && H.head ? 1 : 0
 }
 
-/** A crate cell: the face's glyph, dimmer with distance (hitT / hitFace are the cast's). */
-function crateCell(g: Game, F: Frame, i: number, ci: number) {
-  const base = Math.min(6, Math.floor(hitT / 7))
-  F.ch[i] = FACE[hitFace]!
-  F.col[i] = tone(g, g.crates[ci]!.hue, hitFace === 1 ? base - 1 : hitFace === 0 ? base + 2 : base)
-  F.depth[i] = hitT
-  F.id[i] = ci + 1
-}
-
-/** A grid line in z ('-') or x ('.') where the cell's ground crosses a 4 m line; ' ' elsewhere. */
-function gridChar(F: Frame, x: number, tg: number, tgUp: number) {
-  if (tg >= 70) return ' '
-  const dx = F.dx[x]!
-  const dz = F.dz[x]!
-  if (tgUp > 0 && Math.floor((tg * dz) / 4) !== Math.floor((tgUp * dz) / 4)) return '-'
-  if (x > 0 && Math.floor((tg * dx) / 4) !== Math.floor((tg * F.dx[x - 1]!) / 4)) return '.'
-  return ' '
-}
-
-/** A ground cell: the grid, fading with distance. `tg`: this row's ground depth; `tgUp`: the row above's. */
-function groundCell(g: Game, F: Frame, i: number, x: number, tg: number, tgUp: number) {
-  F.ch[i] = gridChar(F, x, tg, tgUp)
-  F.col[i] = tone(g, 3, tg / 9)
-}
-
-/** A sky cell: dim at the top to bright at the horizon (`s` 0 to 1 down the view), a '-' on the horizon itself. */
-function skyCell(g: Game, F: Frame, i: number, x: number, y: number, s: number) {
-  F.ch[i] = s > 0.92 ? '-' : (x + y) & 1 ? ' ' : s > 0.6 ? ':' : '.'
-  F.col[i] = tone(g, 5, 1 + (1 - s) * 5)
-}
-
-function drawRow(g: Game, F: Frame, y: number, k: ReturnType<typeof camera>) {
-  const yc = -(y + 0.5 - k.hy) / k.fy
-  const tg = yc < 0 ? -EYE / yc : 0 // where this row's ground is, in depth
-  const up = -(y - 0.5 - k.hy) / k.fy
-  const tgUp = up < 0 ? -EYE / up : 0
-  const s = y / k.hy
-  for (let x = 0; x < g.cols; x++) {
-    const i = y * g.cols + x
-    F.id[i] = 0
-    F.head[i] = 0
-    F.depth[i] = Infinity
-    const ci = cast(g.crates, F.dx[x]!, yc, F.dz[x]!)
-    if (ci >= 0) crateCell(g, F, i, ci)
-    else if (yc < 0) groundCell(g, F, i, x, tg, tgUp)
-    else skyCell(g, F, i, x, y, s)
-  }
-}
-
-function drawWorld(g: Game, F: Frame) {
+/** The world as pixels with a depth-buffer and an id-buffer; no gun, marks or HUD. Clears the gun's buffers. */
+export function renderWorld(g: Game): Frame {
+  const F = frameFor(g)
   const k = camera(g)
-  columnRays(g, F, k)
-  for (let y = 0; y < g.rows; y++) drawRow(g, F, y, k)
+  F.gun.fill(0)
+  F.gz.fill(Infinity)
+  for (let py = 0; py < F.h; py++) {
+    const v = -(py + 0.5 - k.cy) / k.f
+    const dy = v * CP - SP
+    const dz = v * SP + CP
+    for (let px = 0; px < F.w; px++) {
+      const dx = (px + 0.5 - k.cx) / k.f
+      trace(g, dx, dy, dz)
+      pixelOut(g, F, py * F.w + px, dx, dy, dz)
+    }
+  }
+  return F
 }
 
-/** A humanoid in a w x h box: a head in the top quarter, a body below. Returns '' outside it. */
-function silhouette(u: number, v: number, w: number): string {
-  if (v < 0.28) return Math.abs(u - 0.5) <= Math.max(0.22, 0.5 / w + 0.001) ? '@' : ''
-  return w <= 3 || Math.abs(u - 0.5) <= 0.4 ? '#' : ''
-}
-
-/** One target's cells, behind any nearer crate (the z-test); a dropping one is drawn but not hittable. */
-function drawTarget(g: Game, F: Frame, t: Target) {
-  const p = project(g, t.x, 0, t.z)
-  if (!p) return
-  const w = Math.max(2, Math.round(TARGET_W * p.scale))
-  const h = Math.max(2, Math.round(TARGET_H * p.scale * 0.5))
-  const x0 = Math.round(p.x - w / 2)
-  const feet = Math.round(p.y) // first row below the ground line
-  const top = feet - h
-  const sink = Math.round((1 - standing(t)) * h)
-  const col = tone(g, 0, p.z / 9)
-  const id = alive(t) ? TARGET_ID + t.id : 0
-  for (let y = Math.max(0, top + sink); y < Math.min(feet, g.rows); y++) {
-    for (let x = Math.max(0, x0); x < Math.min(x0 + w, g.cols); x++) {
-      const i = y * g.cols + x
-      const ch = silhouette((x + 0.5 - x0) / w, (y - sink + 0.5 - top) / h, w)
-      if (!ch || !(p.z < F.depth[i]!)) continue
-      F.ch[i] = ch
-      F.col[i] = col
-      F.depth[i] = p.z
-      F.id[i] = id
-      F.head[i] = ch === '@' ? 1 : 0
+/** Turns pixels into cells: '▀' with the top pixel as the color and the bottom one as the backgroundColor. */
+export function compose(F: Frame): void {
+  for (let y = 0; y < F.rows; y++) {
+    for (let x = 0; x < F.cols; x++) {
+      const i = y * F.cols + x
+      F.col[i] = hex(F.pix[2 * y * F.w + x]!)
+      F.bg[i] = hex(F.pix[(2 * y + 1) * F.w + x]!)
+      F.ch[i] = '▀'
     }
   }
 }
 
-function drawTargets(g: Game, F: Frame) {
-  for (const t of g.targets) drawTarget(g, F, t)
-}
-
-/** The world and the targets as a frame of cells with a z-buffer and an id-buffer; no HUD, gun or marks. */
-export function render(g: Game): Frame {
-  const F = frameFor(g)
-  drawWorld(g, F)
-  drawTargets(g, F)
-  return F
-}
-
-/** What a click at a cell lands on, by the id-buffer of a fresh render. */
-export function pickAt(g: Game, x: number, y: number): Hit {
-  const F = render(g)
-  if (x < 0 || y < 0 || x >= g.cols || y >= g.rows) return { kind: 'none', head: false }
-  const i = y * g.cols + x
-  const id = F.id[i]!
-  if (id >= TARGET_ID) {
-    const target = g.targets.find(t => t.id === id - TARGET_ID)
-    if (target) return { kind: 'target', target, head: F.head[i] === 1 }
-  } else if (id > 0) return { kind: 'crate', crate: g.crates[id - 1], head: false }
-  return { kind: 'none', head: false }
-}
-
 // --- play
+
+/** The pointer at a cell position (`fine`: a sub-cell one, where the terminal reports it). */
+export function setAim(g: Game, x: number, y: number, fine?: { x: number; y: number }) {
+  const cx = fine?.x ?? x + 0.5
+  const cy = fine?.y ?? y + 0.5
+  g.aim = { x: cx, y: cy * 2 }
+  g.cross = { x, y }
+}
 
 export function startReload(g: Game): void {
   if (g.reloadLeft > 0 || g.ammo >= g.weapon.mag || g.reserve === 0) return
@@ -387,31 +511,30 @@ function ageTargets(g: Game, dt: number) {
   g.targets = g.targets.filter(t => (t.dead ?? 0) < DROP_MS && t.age < t.ttl + DROP_MS)
 }
 
-/** The view turns toward the side the pointer nears (outer 20% of the width), capped at MAX_YAW. */
-function turn(g: Game, dt: number, still: boolean) {
-  const fx = g.cross ? g.cross.x / Math.max(1, g.cols - 1) : 0.5
-  const want = still ? 0 : fx < 0.2 ? -(0.2 - fx) / 0.2 : fx > 0.8 ? (fx - 0.8) / 0.2 : 0
-  g.yaw += (want * MAX_YAW - g.yaw) * Math.min(1, dt / 150)
+function tickFx(g: Game, dt: number) {
+  for (const m of g.marks) m.ttl -= dt
+  g.marks = g.marks.filter(m => m.ttl > 0)
+  if (g.tracer && (g.tracer.ttl -= dt) <= 0) g.tracer = undefined
+  g.kick = Math.max(0, g.kick - dt)
+  g.cooldown = Math.max(0, g.cooldown - dt)
 }
 
-/** Moves the round on by `dt` ms: timers, spawns, expiry, the view's yaw, the reload. `still`: motion reduced. */
-export function step(g: Game, dt: number, rng: Rng = Math.random, still = false): void {
+/** Moves the round on by `dt` ms: timers, spawns, expiry, the reload, held-down automatic fire. True if that fire killed. */
+export function step(g: Game, dt: number, rng: Rng = Math.random, still = false): boolean {
   g.t += dt
   g.still = still
   if (g.t >= ROUND_MS) { // the clock hit 0:00: a new round; kills, HS, ACC and money carry over
     Object.assign(g, freshRound(rng, g.gun))
-    return
+    return false
   }
   spawnTick(g, dt, rng)
   ageTargets(g, dt)
-  for (const m of g.marks) m.ttl -= dt
-  g.marks = g.marks.filter(m => m.ttl > 0)
-  g.kick = Math.max(0, g.kick - dt)
-  turn(g, dt, still)
+  tickFx(g, dt)
   if (g.reloadLeft > 0 && (g.reloadLeft -= dt) <= 0) {
     g.reloadLeft = 0
     finishReload(g)
   }
+  return g.held && g.weapon.auto && fire(g) === 'hit'
 }
 
 function kill(g: Game, t: Target, hs: boolean) {
@@ -424,15 +547,20 @@ function kill(g: Game, t: Target, hs: boolean) {
   g.feed = [...g.feed, `you [${g.weapon.name}] > target${hs ? ' HS' : ''} +$${pay}`].slice(-3)
 }
 
-/** Dust where the ray through a cell meets the crate or the ground (none if it flies into the sky). */
-function dust(g: Game, p: Hit, x: number, y: number) {
-  const r = rayThrough(g, x, y)
-  const t = p.kind === 'crate' ? g.frame!.depth[y * g.cols + x]! : r.dy < 0 ? -EYE / r.dy : 0
-  if (t > 0) g.marks.push({ x, y, ch: '*', ttl: 500, w: [t * r.dx, EYE + t * r.dy, t * r.dz] })
+/** What a shot at `h` leaves: a kill and its marker, dust on a crate or the ground, nothing in the sky. True if it killed. */
+function land(g: Game, h: Hit, aim: { x: number; y: number }): boolean {
+  if (h.kind === 'target' && h.target !== undefined && alive(h.target)) {
+    kill(g, h.target, h.head)
+    g.marks.push({ kind: 'hit', x: aim.x, y: aim.y, ttl: 200 })
+    return true
+  }
+  if (h.kind === 'crate' || h.kind === 'ground') g.marks.push({ kind: 'dust', x: 0, y: 0, ttl: 500, w: h.w })
+  return false
 }
 
-/** A shot at a cell: 'hit' drops the target there, 'miss' leaves dust, 'idle' = no round fired. */
-export function fire(g: Game, x: number, y: number): Shot {
+/** One round at the pointer: 'hit' drops the target, 'miss' leaves dust, 'idle' = no round fired. */
+export function fire(g: Game): Shot {
+  if (!g.aim || g.cooldown > 0) return 'idle'
   if (g.reloadLeft > 0 || g.ammo === 0) {
     startReload(g)
     return 'idle'
@@ -440,13 +568,12 @@ export function fire(g: Game, x: number, y: number): Shot {
   g.ammo -= 1
   g.shots += 1
   g.kick = KICK_MS
-  const p = pickAt(g, x, y)
-  if (p.kind === 'target') {
-    kill(g, p.target!, p.head)
-    g.marks.push({ x, y, ch: 'X', ttl: 200 })
-  } else dust(g, p, x, y)
+  g.cooldown = g.weapon.gap
+  const h = hitAt(g, g.aim.x, g.aim.y)
+  g.tracer = { w: h.w, ttl: 90 }
+  const hit = land(g, h, g.aim)
   if (g.ammo === 0) startReload(g)
-  return p.kind === 'target' ? 'hit' : 'miss'
+  return hit ? 'hit' : 'miss'
 }
 
 export const killPayload = (g: Game) => ({ kills: g.kills, hs: g.hs, shots: g.shots, hits: g.hits, money: g.money })

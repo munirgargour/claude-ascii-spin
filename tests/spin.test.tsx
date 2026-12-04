@@ -4,7 +4,7 @@ import type { TestBody } from 'claude-code/testing'
 
 import { gradientColor, PALETTES, randomPalette } from '../hooks/palettes'
 import {
-  addGun, COLS, colsFor, GROUPS, layLevel, MIN_ROWS, parseGlb, randomShape, renderFrame, renderTiled, ROWS, SHAPES,
+  addGun, COLS, colsFor, GROUPS, gunMesh, layLevel, MIN_ROWS, parseGlb, randomShape, renderFrame, renderTiled, ROWS, SHAPES,
 } from '../hooks/shapes'
 
 test('every shape draws a full, non-blank frame that changes as it turns', async () => {
@@ -346,14 +346,14 @@ test('/spin game opens a focused range pane that closes on Esc, and leaves the s
   on('command.register', () => ({ value: { command: 'spin' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  const run = (args: string) => $.command.run({ command: 'spin', args } as Parameters<typeof $.command.run>[0])
+  const run = (args: string) => $.command.run({ command: 'spin', args, presentation: { isFullscreen: true, columns: 120 } } as Parameters<typeof $.command.run>[0])
   expect((await run('')).text).toContain('Current: donut') // the stored 'game' falls back to the default
   expect((await run('game')).text).toContain('Range open')
-  expect(opened).toMatchObject([{ id: 'range', focus: true, closeOnEscape: true }])
+  expect(opened).toMatchObject([{ id: 'range', columns: 60, focus: true, closeOnEscape: true }])
   expect(stored.shape).toBe(undefined)
 })
 
-test('the range pane draws a Client for ./range.tsx with the gun as rows, or null with none loaded', async ($, on) => {
+test('the range pane draws a Client for ./range.tsx with the gun mesh, or null with none loaded', async ($, on) => {
   const glb = tetraGlb()
   let loaded = false
   const file = { name: 'Pyramid Gun.glb', kind: 'file' as const, size: glb.length, mtimeMs: 0, isLink: false }
@@ -370,12 +370,12 @@ test('the range pane draws a Client for ./range.tsx with the gun as rows, or nul
   on('command.register', () => ({ value: { command: 'spin' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   const start = () => $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  const run = (args: string) => $.command.run({ command: 'spin', args } as Parameters<typeof $.command.run>[0])
+  const run = (args: string) => $.command.run({ command: 'spin', args, presentation: { isFullscreen: true, columns: 120 } } as Parameters<typeof $.command.run>[0])
   const client = async () => {
     const ui = await $.ui.mount(PANE)
     const c = await ui.find({ type: 'Client' })
     await ui.unmount()
-    return c?.props as { module: string; props: { seed: number; gun: { name: string; rows: string[] } | null } } | undefined
+    return c?.props as { module: string; props: { seed: number; gun: { name: string; v: number[]; t: number[]; min: number[]; max: number[] } | null } } | undefined
   }
 
   await start()
@@ -389,6 +389,17 @@ test('the range pane draws a Client for ./range.tsx with the gun as rows, or nul
   await run('game')
   const gun = (await client())?.props.gun
   expect(gun?.name).toBe('pyramid-gun')
-  expect(gun!.rows.length > 0 && gun!.rows.length <= 16 && gun!.rows.every(r => r.length <= 48)).toBe(true)
-  expect(gun!.rows.join('').trim().length > 0).toBe(true)
+  expect(gun!.v.length).toBe(12) // the tetrahedron's four corners survive clustering
+  expect(JSON.stringify(gun).length <= 90000).toBe(true)
+})
+
+test('gunMesh quantizes into 0..1023, indexes real vertices, and stays within the props budget', async () => {
+  expect(gunMesh('not-a-gun')).toBe(undefined)
+  addGun('mesh-gun', tetraGlb())
+  const g = gunMesh('mesh-gun')!
+  expect(g.name).toBe('mesh-gun')
+  expect(g.v.length % 3 === 0 && g.v.every(n => Number.isInteger(n) && n >= 0 && n <= 1023)).toBe(true)
+  expect(g.t.length > 0 && g.t.length % 3 === 0 && g.t.every(i => Number.isInteger(i) && i >= 0 && i < g.v.length / 3)).toBe(true)
+  expect(g.min.length + g.max.length).toBe(6)
+  expect(JSON.stringify(g).length <= 90000).toBe(true)
 })

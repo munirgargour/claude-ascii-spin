@@ -1,92 +1,310 @@
 import type { ClientKeyEvent, ClientModule, ClientPointerEvent, JsonValue } from 'claude-code'
 
-import { fire, killPayload, newGame, project, render, ROUND_MS, seeded, startReload, step } from './fps'
-import type { Frame, Game, Gun } from './fps'
+import {
+  camera, compose, fire, hitAt, KICK_MS, killPayload, newGame, pack, project, renderWorld, ROUND_MS, seeded, setAim, startReload, step,
+} from './fps'
+import type { Frame, Game, GunMesh } from './fps'
 import { gradientColor } from './palettes'
 
-// `/spin game`: a first-person firing range in a pane. The 3D world is in fps.ts; this file is the
-// surface module: input, the gun viewmodel, the HUD and the composition into colored runs.
+// `/spin game`: a fixed-camera firing range in a pane. The 3D world is in fps.ts; this file is the surface
+// module: input, the gun model (rasterized with a z-buffer and turned to the aim), the effects, the HUD and
+// the composition into colored runs.
 
 const TICK_MS = 33
 const FALLBACK = { cols: 80, rows: 24 } // before the first layout
-const MAX_GUN = { rows: 16, cols: 48 }
-// The built-in rifle, used when the hooks module sends no gun model. The barrel points left.
-export const RIFLE = [
-  '      __________________________',
-  '  ===[]_|__|_______||__\\_______  \\',
-  '      \\_______________|_|_|______\\_\\',
-  '         |  |      (___)   |__|    \\\\',
-  '         |__|                       \\_\\',
+const MAX_TRIS = 30_000
+const PIVOT = [0.55, -0.5, 1.5] // the grip, in camera space: right, up, forward (metres)
+const TOE = 0.5 // the viewmodel is drawn from an angled camera: the barrel points this far left of the aim
+const YAW = [-0.45, 0.35] // how far the gun can turn left and right of straight ahead
+const PITCH = 0.3 // and up or down
+const RECOIL = { back: 0.08, rise: 0.09 } // metres along the barrel and radians of muzzle rise at the start of a kick
+const KEY = unit([-0.4, 0.6, -0.7]) // the gun's key light, in camera space
+const HALF = unit([KEY[0]!, KEY[1]!, KEY[2]! - 1]) // its half-vector with the view direction (0, 0, -1)
+const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v)
+function unit(v: number[]) { const l = Math.hypot(...v); return v.map(c => c / l) }
+
+// --- the gun model
+
+type Vec = [number, number, number]
+type Box = [number, number, number, number, number, number]
+
+// A box's 8 corners are indexed by bits (x, y, z); its 6 faces as quads of corners. The corners are shared, so
+// the vertex normals blend across edges and the faces shade as a gradient (a rounded, machined look).
+const QUADS = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]]
+
+/** The mesh a box adds: 8 vertices and 12 triangles. */
+function boxMesh(b: Box, base: number, v: number[], t: number[]) {
+  for (let c = 0; c < 8; c++) v.push(b[c & 4 ? 1 : 0], b[c & 2 ? 3 : 2], b[c & 1 ? 5 : 4])
+  for (const [a, b2, c, d] of QUADS) t.push(base + a!, base + b2!, base + c!, base + a!, base + c!, base + d!)
+}
+
+/** Raw float vertices to the wire format: ints 0..1023 within the bounds. */
+function quantize(name: string, lengthM: number, v: number[], t: number[]): GunMesh {
+  const min = [0, 1, 2].map(a => Math.min(...v.filter((_, i) => i % 3 === a)))
+  const max = [0, 1, 2].map(a => Math.max(...v.filter((_, i) => i % 3 === a)))
+  return { name, lengthM, min, max, t, v: v.map((c, i) => Math.round(((c - min[i % 3]!) / ((max[i % 3]! - min[i % 3]!) || 1)) * 1023)) }
+}
+
+const RIFLE_BOXES: Box[] = [
+  [0.2, 0.62, 0.04, 0.13, -0.025, 0.025], // receiver
+  [0.2, 0.58, 0.13, 0.145, -0.012, 0.012], // top rail
+  [0.5, 0.78, 0.06, 0.115, -0.03, 0.03], // handguard
+  [0.62, 0.88, 0.085, 0.105, -0.01, 0.01], // barrel
+  [0.8, 0.82, 0.105, 0.13, -0.005, 0.005], // front sight
+  [0.0, 0.2, 0.01, 0.11, -0.02, 0.02], // stock
+  [0.26, 0.3, -0.07, 0.04, -0.02, 0.02], // grip
+  [0.4, 0.45, -0.1, 0.04, -0.02, 0.02], // magazine
 ]
 
-// --- colors: each HUD element has its own, drifting along the round's palette
+/** The built-in low-poly rifle, used when the hooks module sends no gun model. */
+export const RIFLE: GunMesh = (() => {
+  const v: number[] = []
+  const t: number[] = []
+  RIFLE_BOXES.forEach((b, i) => boxMesh(b, i * 8, v, t))
+  return quantize('ak47', 0.88, v, t)
+})()
+
+const nums = (a: unknown, n: number): a is number[] => Array.isArray(a) && a.length === n && a.every(x => typeof x === 'number' && Number.isFinite(x))
+
+const isInt = (x: unknown, lo: number, hi: number): x is number => Number.isInteger(x) && (x as number) >= lo && (x as number) < hi
+
+type Raw = Partial<Record<keyof GunMesh, unknown>>
+
+/** Are the fields the right kinds of thing? */
+const shaped = (m: Raw | null): m is Raw & GunMesh =>
+  !!m && typeof m === 'object' && typeof m.name === 'string' && typeof m.lengthM === 'number' && nums(m.min, 3) && nums(m.max, 3) && Array.isArray(m.v) && Array.isArray(m.t)
+
+/** Vertex ints within 0..1023, whole triangles, indices in range, not too many. */
+function dataOk(v: number[], t: number[]) {
+  const n = v.length / 3
+  return Number.isInteger(n) && n >= 3 && t.length >= 3 && t.length % 3 === 0 && t.length <= MAX_TRIS && v.every(x => x >= 0 && x <= 1023) && t.every(x => isInt(x, 0, n))
+}
+
+/** The `gun` prop, trusted no further than its shape. */
+export function parseGun(v: unknown): GunMesh | null {
+  const m = v as Raw | null
+  if (!shaped(m) || !m.v.every(x => typeof x === 'number') || !dataOk(m.v, m.t)) return null
+  return { name: m.name, lengthM: m.lengthM, min: m.min, max: m.max, v: m.v, t: m.t }
+}
+
+type Rig = {
+  n: number
+  tris: number[]
+  rel: Float32Array // vertices relative to the grip, in model units
+  view: Float32Array // this frame's camera-space vertices
+  scr: Float32Array // their pixel positions
+  nrm: Float32Array // their camera-space normals
+  tip: Vec // the muzzle tip relative to the grip
+  ext: number // model length along x
+}
+const rigs = new WeakMap<GunMesh, Rig>()
+
+function rigOf(m: GunMesh): Rig {
+  let r = rigs.get(m)
+  if (!r) {
+    const n = m.v.length / 3
+    const at = (a: number, f: number) => m.min[a]! + f * (m.max[a]! - m.min[a]!)
+    const grip = [at(0, 0.3), at(1, 0.45), at(2, 0.5)]
+    const rel = new Float32Array(n * 3)
+    for (let i = 0; i < n * 3; i++) rel[i] = at(i % 3, m.v[i]! / 1023) - grip[i % 3]!
+    r = { n, tris: m.t, rel, view: new Float32Array(n * 3), scr: new Float32Array(n * 2), nrm: new Float32Array(n * 3), tip: [m.max[0]! - grip[0]!, at(1, 0.62) - grip[1]!, 0], ext: m.max[0]! - m.min[0]! || 1 }
+    rigs.set(m, r)
+  }
+  return r
+}
+
+// --- the pose: the muzzle turns to the aim point
+
+type Pose = { p: Vec; f: Vec; u: Vec; r: Vec; s: number }
+
+/** Camera-space point the aim ray ends at: where it hits the world, or 30 m out. */
+function aimPoint(g: Game): Vec {
+  const k = camera(g)
+  const a = g.aim ?? { x: k.cx, y: k.cy }
+  const t = hitAt(g, a.x, a.y).t
+  return [((a.x - k.cx) / k.f) * t, (-(a.y - k.cy) / k.f) * t, t]
+}
+
+/** The grip, the barrel direction and the model's scale: recoil kicks it back and raises the muzzle. */
+export function gunPose(g: Game, mesh: GunMesh = g.gun ?? RIFLE): Pose {
+  const a = aimPoint(g)
+  const dx = a[0] - PIVOT[0]!
+  const dy = a[1] - PIVOT[1]!
+  const dz = a[2] - PIVOT[2]!
+  const k = g.kick / KICK_MS
+  const yaw = clamp(Math.atan2(dx, dz), YAW[0]!, YAW[1]!) - TOE
+  const pitch = clamp(Math.atan2(dy, Math.hypot(dx, dz)), -PITCH, PITCH) + RECOIL.rise * k
+  const f: Vec = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)]
+  const rl = Math.hypot(f[2], f[0])
+  const r: Vec = [f[2] / rl, 0, -f[0] / rl]
+  const u: Vec = [f[1] * r[2], f[2] * r[0] - f[0] * r[2], -f[1] * r[0]]
+  const back = RECOIL.back * k
+  const len = clamp(0.55 + 0.7 * mesh.lengthM, 0.75, 1.3)
+  return { p: [PIVOT[0]! - f[0] * back, PIVOT[1]! - f[1] * back, PIVOT[2]! - f[2] * back], f, u, r, s: len / rigOf(mesh).ext }
+}
+
+const place = (q: Pose, a: number, b: number, c: number): Vec => [
+  q.p[0] + q.s * (a * q.f[0] + b * q.u[0] + c * q.r[0]),
+  q.p[1] + q.s * (a * q.f[1] + b * q.u[1] + c * q.r[1]),
+  q.p[2] + q.s * (a * q.f[2] + b * q.u[2] + c * q.r[2]),
+]
+
+/** The muzzle tip in pixels; null if the gun is behind the eye. */
+export function muzzleTip(g: Game): { x: number; y: number } | null {
+  const mesh = g.gun ?? RIFLE
+  const q = gunPose(g, mesh)
+  const [a, b, c] = rigOf(mesh).tip
+  const p = place(q, a, b, c)
+  if (p[2] < 0.1) return null
+  const k = camera(g)
+  return { x: k.cx + (p[0] / p[2]) * k.f, y: k.cy - (p[1] / p[2]) * k.f }
+}
+
+// --- rasterizing the gun
+
+function transform(r: Rig, q: Pose, g: Game) {
+  const k = camera(g)
+  for (let i = 0; i < r.n; i++) {
+    const p = place(q, r.rel[i * 3]!, r.rel[i * 3 + 1]!, r.rel[i * 3 + 2]!)
+    r.view.set(p, i * 3)
+    r.scr[i * 2] = k.cx + (p[0] / p[2]) * k.f
+    r.scr[i * 2 + 1] = k.cy - (p[1] / p[2]) * k.f
+  }
+}
+
+/** Vertex normals: the camera-facing face normals added up, then unit length. */
+function normals(r: Rig) {
+  r.nrm.fill(0)
+  const v = r.view
+  for (let t = 0; t < r.tris.length; t += 3) {
+    const [a, b, c] = [r.tris[t]! * 3, r.tris[t + 1]! * 3, r.tris[t + 2]! * 3]
+    const e1 = [v[b]! - v[a]!, v[b + 1]! - v[a + 1]!, v[b + 2]! - v[a + 2]!]
+    const e2 = [v[c]! - v[a]!, v[c + 1]! - v[a + 1]!, v[c + 2]! - v[a + 2]!]
+    let nx = e1[1]! * e2[2]! - e1[2]! * e2[1]!
+    let ny = e1[2]! * e2[0]! - e1[0]! * e2[2]!
+    let nz = e1[0]! * e2[1]! - e1[1]! * e2[0]!
+    if (nx * v[a]! + ny * v[a + 1]! + nz * v[a + 2]! > 0) { nx = -nx; ny = -ny; nz = -nz }
+    for (const i of [a, b, c]) { r.nrm[i]! += nx; r.nrm[i + 1]! += ny; r.nrm[i + 2]! += nz }
+  }
+}
+
+/** Gunmetal under the key light, with a specular highlight; (nx, ny, nz) need not be unit. */
+function metal(nx: number, ny: number, nz: number): number {
+  const l = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1)
+  const d = Math.max(0, (nx * KEY[0]! + ny * KEY[1]! + nz * KEY[2]!) * l)
+  const spec = Math.max(0, (nx * HALF[0]! + ny * HALF[1]! + nz * HALF[2]!) * l) ** 24 * 150
+  const lit = 0.22 + 0.78 * d
+  return pack(72 * lit + spec, 78 * lit + spec, 90 * lit + spec)
+}
+
+type Tri = { v: [number, number, number]; x: number[]; y: number[]; den: number; xa: number; xb: number; ya: number; yb: number }
+
+/** A triangle's screen corners and the pixel box it covers; null if it is edge-on or behind the eye. */
+function setup(r: Rig, F: Frame, v: [number, number, number]): Tri | null {
+  const x = v.map(i => r.scr[i * 2]!)
+  const y = v.map(i => r.scr[i * 2 + 1]!)
+  const den = (y[1]! - y[2]!) * (x[0]! - x[2]!) + (x[2]! - x[1]!) * (y[0]! - y[2]!)
+  if (Math.abs(den) < 1e-6 || v.some(i => r.view[i * 3 + 2]! < 0.1)) return null
+  return {
+    v, x, y, den, xa: Math.max(0, Math.floor(Math.min(...x))), xb: Math.min(F.w - 1, Math.ceil(Math.max(...x))),
+    ya: Math.max(0, Math.floor(Math.min(...y))), yb: Math.min(F.h - 1, Math.ceil(Math.max(...y))),
+  }
+}
+
+/** One component (`o`) of a per-vertex array of stride `k`, blended by the barycentric weights. */
+const blend = (arr: Float32Array, k: number, o: number, q: Tri, w: number[]) =>
+  w[0]! * arr[q.v[0] * k + o]! + w[1]! * arr[q.v[1] * k + o]! + w[2]! * arr[q.v[2] * k + o]!
+
+/** One pixel of a triangle: inside, nearer than the gun so far, then shaded from the blended normal. */
+function texel(r: Rig, F: Frame, q: Tri, x: number, y: number) {
+  const w0 = ((q.y[1]! - q.y[2]!) * (x + 0.5 - q.x[2]!) + (q.x[2]! - q.x[1]!) * (y + 0.5 - q.y[2]!)) / q.den
+  const w1 = ((q.y[2]! - q.y[0]!) * (x + 0.5 - q.x[2]!) + (q.x[0]! - q.x[2]!) * (y + 0.5 - q.y[2]!)) / q.den
+  const w = [w0, w1, 1 - w0 - w1]
+  if (w[0]! < 0 || w[1]! < 0 || w[2]! < 0) return
+  const z = blend(r.view, 3, 2, q, w)
+  const i = y * F.w + x
+  if (z >= F.gz[i]!) return
+  F.gz[i] = z
+  F.gun[i] = 1
+  F.pix[i] = metal(blend(r.nrm, 3, 0, q, w), blend(r.nrm, 3, 1, q, w), blend(r.nrm, 3, 2, q, w))
+}
+
+function triangle(r: Rig, F: Frame, v: [number, number, number]) {
+  const q = setup(r, F, v)
+  if (!q) return
+  for (let y = q.ya; y <= q.yb; y++) for (let x = q.xa; x <= q.xb; x++) texel(r, F, q, x, y)
+}
+
+/** The gun over the world: every triangle against the gun's own z-buffer. */
+function drawGun(g: Game, F: Frame) {
+  const mesh = g.gun ?? RIFLE
+  const r = rigOf(mesh)
+  transform(r, gunPose(g, mesh), g)
+  normals(r)
+  for (let t = 0; t < r.tris.length; t += 3) triangle(r, F, [r.tris[t]!, r.tris[t + 1]!, r.tris[t + 2]!])
+}
+
+// --- effects, in pixels
+
+const plot = (F: Frame, x: number, y: number, q: number) => {
+  const px = Math.round(x)
+  const py = Math.round(y)
+  if (px >= 0 && py >= 0 && px < F.w && py < F.h) F.pix[py * F.w + px] = q
+}
+
+function disc(F: Frame, x: number, y: number, r: number, q: number) {
+  for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) if (dx * dx + dy * dy <= r * r + 0.5) plot(F, x + dx, y + dy, q)
+}
+
+function line(F: Frame, a: { x: number; y: number }, b: { x: number; y: number }, q: number) {
+  const n = Math.min(400, Math.ceil(Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y))))
+  for (let i = 0; i <= n; i++) plot(F, a.x + ((b.x - a.x) * i) / (n || 1), a.y + ((b.y - a.y) * i) / (n || 1), q)
+}
+
+function drawMarks(g: Game, F: Frame) {
+  for (const m of g.marks) {
+    if (m.kind === 'hit') {
+      for (const d of [3, 4, 5]) for (const [sx, sy] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) plot(F, m.x + sx! * d, m.y + sy! * d, pack(255, 255, 255))
+      continue
+    }
+    const p = m.w && project(g, ...m.w)
+    if (p) disc(F, p.x, p.y, 1 + Math.round(((500 - m.ttl) / 500) * 3), pack(196, 172, 128))
+  }
+}
+
+/** The tracer from the muzzle tip to the hit, and the flash at the tip for the first part of the kick. */
+function drawShot(g: Game, F: Frame) {
+  const tip = muzzleTip(g)
+  if (!tip) return
+  const end = g.tracer && project(g, ...g.tracer.w)
+  if (end) line(F, tip, end, pack(255, 236, 160))
+  if (g.kick < KICK_MS - 70) return
+  disc(F, tip.x, tip.y, 3, pack(255, 190, 70))
+  disc(F, tip.x, tip.y, 1, pack(255, 255, 235))
+  for (const d of [4, 5, 6]) { plot(F, tip.x - d, tip.y, pack(255, 220, 120)); plot(F, tip.x + d, tip.y, pack(255, 220, 120)); plot(F, tip.x, tip.y - d, pack(255, 220, 120)) }
+}
+
+// --- text over the cells: HUD and crosshair
 
 export const HUD_IDS = ['timer', 'feed', 'health', 'money', 'weapon', 'stats', 'cross'] as const
 export type HudId = (typeof HUD_IDS)[number]
 
+/** Each HUD element has its own color, drifting along the round's palette. */
 export function hudColors(stops: string[], t: number): Record<HudId, string> {
   const out = {} as Record<HudId, string>
   HUD_IDS.forEach((id, i) => { out[id] = gradientColor(stops, t / 4000 + i / HUD_IDS.length) })
   return out
 }
 
-// --- drawing
-
 export function put(F: Frame, x: number, y: number, text: string, c: string, solid = false) {
   if (y < 0 || y >= F.rows) return
   for (let i = 0; i < text.length; i++) {
     if (x + i >= 0 && x + i < F.cols && (solid || text[i] !== ' ')) {
-      F.ch[y * F.cols + x + i] = text[i]!
-      F.col[y * F.cols + x + i] = c
+      const k = y * F.cols + x + i
+      F.ch[k] = text[i]!
+      F.col[k] = c
+      if (solid) F.bg[k] = '#0c0c0c'
     }
-  }
-}
-
-const gunInfo = new WeakMap<string[], { w: number; mx: number; my: number }>()
-
-/** Width of the gun and the cell of its left-most mark (the muzzle), found once per model. */
-function measure(rows: string[]) {
-  let info = gunInfo.get(rows)
-  if (!info) {
-    info = { w: Math.max(0, ...rows.map(r => r.length)), mx: Infinity, my: 0 }
-    rows.forEach((r, y) => { const x = r.search(/\S/); if (x >= 0 && x < info!.mx) { info!.mx = x; info!.my = y } })
-    gunInfo.set(rows, info)
-  }
-  return info
-}
-
-/** The gun at the bottom right, over the world: recoil kicks it up 2 rows with a flash at the muzzle; it bobs while idle. */
-function drawGun(g: Game, F: Frame, hud: Record<HudId, string>) {
-  const rows = g.gun?.rows ?? RIFLE
-  const m = measure(rows)
-  const x0 = g.cols - m.w
-  const y0 = g.rows - 1 - rows.length + gunLift(g) // the last row is the HUD's
-  rows.forEach((line, i) => put(F, x0, y0 + i, line, gradientColor(g.stops, i / rows.length + g.t / 6000)))
-  if (g.kick > 0 && m.mx < Infinity) put(F, x0 + m.mx - 2, y0 + m.my, '+*', hud.cross)
-}
-
-/** Rows the gun is moved down: -2 while kicked, else the idle bob (0 or 1). */
-function gunLift(g: Game) {
-  if (g.kick > 0) return -2
-  return !g.still && Math.sin(g.t / 450) > 0.5 ? 1 : 0
-}
-
-function drawMarks(g: Game, F: Frame, color: string) {
-  for (const m of g.marks) {
-    let x = m.x
-    let y = m.y
-    if (m.w) {
-      const p = project(g, ...m.w)
-      if (!p) continue
-      x = Math.round(p.x - 0.5)
-      y = Math.round(p.y - 0.5)
-    }
-    if (m.ch === 'X') { // the hit marker: four diagonals round the crosshair
-      put(F, x - 1, y - 1, '\\', color)
-      put(F, x + 1, y - 1, '/', color)
-      put(F, x - 1, y + 1, '/', color)
-      put(F, x + 1, y + 1, '\\', color)
-    } else put(F, x, y, m.ttl > 350 ? '*' : '.', color) // dust: a puff, then a speck
   }
 }
 
@@ -106,6 +324,7 @@ function drawHud(g: Game, F: Frame, col: Record<HudId, string>) {
   put(F, Math.floor((g.cols - stats.length) / 2), last, stats, col.stats, true)
 }
 
+/** A CS-style cross with a gap in the middle, at the pointer's cell. */
 function drawCrosshair(g: Game, F: Frame, color: string) {
   if (!g.cross) return
   const { x, y } = g.cross
@@ -115,25 +334,27 @@ function drawCrosshair(g: Game, F: Frame, color: string) {
   put(F, x, y + 1, '|', color)
 }
 
-/** The whole frame: world, targets, marks, the gun, the HUD and the crosshair, in that order. */
+/** The whole frame: world, gun, effects, then the cells, the HUD and the crosshair. */
 export function draw(g: Game): Frame {
-  const F = render(g)
+  const F = renderWorld(g)
+  drawGun(g, F)
+  drawMarks(g, F)
+  drawShot(g, F)
+  compose(F)
   const col = hudColors(g.stops, g.t)
-  drawMarks(g, F, col.cross)
-  drawGun(g, F, col)
   drawHud(g, F, col)
   drawCrosshair(g, F, col.cross)
   return F
 }
 
-/** A row as runs of one color. */
-export function runs(F: Frame, y: number): { c: string; text: string }[] {
-  const out: { c: string; text: string }[] = []
+/** A row as runs of one color pair. */
+export function runs(F: Frame, y: number): { c: string; bg: string; text: string }[] {
+  const out: { c: string; bg: string; text: string }[] = []
   for (let x = 0; x < F.cols; x++) {
     const i = y * F.cols + x
     const last = out[out.length - 1]
-    if (last && last.c === F.col[i]) last.text += F.ch[i]
-    else out.push({ c: F.col[i]!, text: F.ch[i]! })
+    if (last && last.c === F.col[i] && last.bg === F.bg[i]) last.text += F.ch[i]
+    else out.push({ c: F.col[i]!, bg: F.bg[i]!, text: F.ch[i]! })
   }
   return out
 }
@@ -142,20 +363,22 @@ export function runs(F: Frame, y: number): { c: string; text: string }[] {
 
 const games = new WeakMap<object, Game>() // one round per instance; the surface object is stable across calls
 
-/** The `gun` prop, trusted no further than its shape: at most 16 rows of 48 columns. */
-export function parseGun(v: unknown): Gun | null {
-  const gun = v as { name?: unknown; rows?: unknown } | null
-  if (!gun || typeof gun !== 'object' || !Array.isArray(gun.rows) || typeof gun.name !== 'string') return null
-  const rows = gun.rows.filter((r): r is string => typeof r === 'string').slice(0, MAX_GUN.rows).map(r => r.slice(0, MAX_GUN.cols))
-  return rows.length ? { name: gun.name, rows } : null
-}
-
-function onPointer(g: Game, e: ClientPointerEvent, post: (data: JsonValue) => void) {
-  if (e.type === 'leave') g.cross = undefined
-  else if (e.type !== 'up') g.cross = { x: e.x, y: e.y }
+/** The pointer aims (and the crosshair follows); the left button fires, holding keeps an automatic firing; the right reloads. */
+export function onPointer(g: Game, e: ClientPointerEvent, post: (data: JsonValue) => void) {
+  if (e.type === 'leave') {
+    g.cross = undefined
+    g.aim = undefined
+    g.held = false
+    return
+  }
+  setAim(g, e.x, e.y, e.fine)
+  if (e.type === 'up') g.held = false
   if (e.type !== 'down') return
   if (e.button === 'right') startReload(g)
-  else if (e.button === 'left' && fire(g, e.x, e.y) === 'hit') post(killPayload(g))
+  else if (e.button === 'left') {
+    g.held = true
+    if (fire(g) === 'hit') post(killPayload(g))
+  }
 }
 
 const Range: ClientModule<JsonValue, number> = (props, surface) => {
@@ -167,7 +390,10 @@ const Range: ClientModule<JsonValue, number> = (props, surface) => {
     games.set(surface, game)
     let n = 0
     const redraw = () => surface.setState(++n)
-    surface.every(TICK_MS, () => { step(game, TICK_MS, rng, surface.isMotionReduced); redraw() })
+    surface.every(TICK_MS, () => {
+      if (step(game, TICK_MS, rng, surface.isMotionReduced)) surface.post(killPayload(game))
+      redraw()
+    })
     surface.onPointer(e => { onPointer(game, e, data => surface.post(data)); redraw() })
     surface.onKey((e: ClientKeyEvent) => { if (e.key === 'r') startReload(game); redraw() })
   }
@@ -177,7 +403,9 @@ const Range: ClientModule<JsonValue, number> = (props, surface) => {
   const F = draw(g)
   return (
     <Box flexDirection="column">
-      {Array.from({ length: F.rows }, (_, y) => <Box>{runs(F, y).map(r => <Text color={r.c || undefined}>{r.text}</Text>)}</Box>)}
+      {Array.from({ length: F.rows }, (_, y) => (
+        <Box>{runs(F, y).map(r => <Text color={r.c || undefined} backgroundColor={r.bg || undefined}>{r.text}</Text>)}</Box>
+      ))}
     </Box>
   )
 }
