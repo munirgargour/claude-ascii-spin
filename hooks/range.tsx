@@ -2,7 +2,7 @@ import type { ClientKeyEvent, ClientModule, ClientPointerEvent, JsonValue } from
 
 import {
   BLAST_R, BURST_MS, camera, compose, fire, hitAt, inkCode, KICK_MS, killPayload, newGame, pack, project, renderWorld, ROUND_MS, SCORCH_MS, seeded, setAim,
-  startReload, step, throwNade,
+  step, throwNade,
 } from './fps'
 import type { Blast, Frame, Game, GunMesh } from './fps'
 import { gradientColor } from './palettes'
@@ -383,17 +383,16 @@ function drawHud(g: Game, F: Frame, col: Record<HudId, string>) {
   const last = g.rows - 1
   const left = Math.max(0, ROUND_MS - g.t)
   const clock = `${Math.floor(left / 60000)}:${String(Math.floor((left % 60000) / 1000)).padStart(2, '0')}`
-  const gun = g.reloadLeft > 0 ? 'RELOADING' : `${g.ammo} / ${g.reserve}`
   const acc = g.shots === 0 ? 0 : Math.round((g.hits / g.shots) * 100)
   const stats = `K ${g.kills}  BULL ${g.hs}  ACC ${acc}%`
-  const weapon = `${g.weapon.name}  ${gun}`
-  const nades = `G ${g.grenades}`
+  const weapon = `${g.weapon.name}  ∞` // ammo and grenades never run out
+  const nades = 'G ∞'
   put(F, Math.floor((g.cols - clock.length) / 2), 0, clock, col.timer, true)
   g.feed.forEach((line, i) => put(F, g.cols - line.length, i, line, col.feed, true))
   put(F, 0, last, '+ 100', col.health, true)
   put(F, 7, last, `$ ${g.money}`, col.money, true)
   put(F, g.cols - weapon.length, last, weapon, col.weapon, true)
-  put(F, g.cols - weapon.length - nades.length - 2, last, nades, g.flash > 0 && Math.floor(g.flash / 100) % 2 === 0 ? '#ff4040' : col.weapon, true) // flashes red when a throw finds none
+  put(F, g.cols - weapon.length - nades.length - 2, last, nades, col.weapon, true)
   put(F, Math.floor((g.cols - stats.length) / 2), last, stats, col.stats, true)
 }
 
@@ -479,7 +478,7 @@ export function fit(g: Game, budget = BUDGET): { F: Frame; rows: Run[][] } {
 
 const games = new WeakMap<object, Game>() // one round per instance; the surface object is stable across calls
 
-/** The pointer aims (and the crosshair follows); the left button fires, holding keeps an automatic firing; the right reloads. */
+/** The pointer aims (and the crosshair follows); the left button fires, holding keeps an automatic firing. */
 export function onPointer(g: Game, e: ClientPointerEvent, post: (data: JsonValue) => void) {
   if (e.type === 'leave') {
     g.cross = undefined
@@ -490,18 +489,15 @@ export function onPointer(g: Game, e: ClientPointerEvent, post: (data: JsonValue
   setAim(g, e.x, e.y, e.fine)
   if (e.type === 'up') g.held = false
   if (e.type !== 'down') return
-  if (e.button === 'right') startReload(g)
-  else if (e.button === 'left') {
+  if (e.button === 'left') {
     g.held = true
     if (fire(g) === 'hit') post(killPayload(g))
   }
 }
 
-/** r reloads; g (or G) throws a grenade at the pointer. */
+/** g (or G) throws a grenade at the pointer. */
 export function onKey(g: Game, e: ClientKeyEvent) {
-  const k = e.key.toLowerCase()
-  if (k === 'r') startReload(g)
-  else if (k === 'g') throwNade(g)
+  if (e.key.toLowerCase() === 'g') throwNade(g)
 }
 
 const Range: ClientModule<JsonValue, number> = (props, surface) => {

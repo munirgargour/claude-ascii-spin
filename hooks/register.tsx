@@ -160,7 +160,7 @@ async function openRange($: Engine, columns: number): Promise<string> {
   } catch (err) { // e.g. another plugin holds the id
     return `Range not open: ${err instanceof Error ? err.message : String(err)}.`
   }
-  return 'Range open: aim with the mouse, click to shoot (hold for automatic weapons), r reloads, Esc closes.'
+  return 'Range open: aim with the mouse, click to shoot (hold for automatic weapons), g throws a grenade, Esc closes.'
 }
 
 export const register: Register = on => {

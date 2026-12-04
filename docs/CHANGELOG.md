@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0 - 2026-12-04
+
+- Changed: targets float with no post (the wooden base is gone) and swing left-right and up-down at a fixed depth, each on its own track (0.3 to 1 m up and down, edge never below 0.2 m, top kept inside the view).
+- Changed: ammo and grenades are infinite. No magazine count, no reload (`r` and right-click do nothing now), no grenade count; the HUD shows `<gun>  ∞` and `G ∞`. A grenade blast still hits targets within 3 m across the ground, at any height.
+- Verified: `claude plugin test .` 72 pass, 0 fail (`.atlas/evidence/2026-12-04_float-infinite_tests.txt`). Not yet seen in a live session.
+
 ## 0.6.0 - 2026-12-04
 
 - Changed: the people are replaced by classic round bullseye targets: 3D discs with 5 alternating red and white rings on a thin post, shaded in ASCII. Exactly 3 move at all times, each on its own side-to-side and back-and-forth track, clear of crates and each other. The red center counts as BULL (+$100; the HUD stat is now BULL). A hit target flips down and is replaced within 0.5 s.
