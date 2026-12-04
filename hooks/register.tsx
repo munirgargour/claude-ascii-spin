@@ -152,6 +152,17 @@ function newRange() {
   return { seed: Math.floor(Math.random() * 2 ** 31), gun: (name && gunMesh(name)) || null }
 }
 
+async function openRange($: Engine, columns: number): Promise<string> {
+  range = newRange()
+  try {
+    const opened = await $.ui.open({ id: RANGE, title: 'ascii-spin range', columns: Math.floor(columns / 2), focus: true, closeOnEscape: true })
+    if (!opened.isPlaced) return `Range not open: ${opened.reason}.`
+  } catch (err) { // e.g. another plugin holds the id
+    return `Range not open: ${err instanceof Error ? err.message : String(err)}.`
+  }
+  return 'Range open: aim with the mouse, click to shoot (hold for automatic weapons), r reloads, Esc closes.'
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await loadGuns($) // before the saved shape is checked, since it may be a gun
@@ -186,9 +197,7 @@ export const register: Register = on => {
       if (refused) return { text: refused }
     } else if (arg === 'game' && secs === undefined) {
       // a launcher: the stored spinner shape stays as it was
-      range = newRange()
-      await $.ui.open({ id: RANGE, title: 'ascii-spin range', columns: Math.floor(e.presentation.columns / 2), focus: true, closeOnEscape: true })
-      return { text: 'Range open: aim with the mouse, click to shoot (hold for automatic weapons), r reloads, Esc closes.' }
+      return { text: await openRange($, e.presentation.columns) }
     } else if (secs !== undefined || (arg !== 'off' && !SHAPES.includes(arg))) {
       return { text: `Unknown choice "${e.args.trim()}". ${shapes} ${usage}` }
     }

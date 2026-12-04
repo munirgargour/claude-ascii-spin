@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 - 2026-12-04
+
+- Fixed: the range pane stayed blank because each frame's tree serialized to more than the engine's 100000-character cap at a real pane size (about 136x59). Every frame now keeps under a 90000-character budget, giving up color depth and then the second pixel per cell only when needed (79k chars at 136x59; 300x90 still fits).
+- Fixed: `/spin game` reported "Range open" even when the pane was not placed; it now replies `Range not open: <reason>.`
+- Verified: `claude plugin test .` 56 pass, 0 fail (`.atlas/evidence/2026-12-04_range-tree-budget_tests.txt`); validate passed; tsc clean; `fallow audit` warn only.
+
 ## 0.4.0 - 2026-12-04
 
 - Verified: `claude plugin test .` 49 pass, 0 fail (`.atlas/evidence/2026-12-04_aim-range_tests.txt`); `claude plugin validate .` passed; tsc 5.7.3 clean; `fallow audit` warn only; the six shipped guns serialize to 53k-72k characters (limit 90k). Not yet seen in a live session.

@@ -6,7 +6,7 @@ import {
 } from '../hooks/fps'
 import type { Crate, Game, GunMesh, Target } from '../hooks/fps'
 import { PALETTES } from '../hooks/palettes'
-import { draw, HUD_IDS, hudColors, muzzleTip, onPointer, parseGun, RIFLE, runs } from '../hooks/range'
+import Range, { BUDGET, draw, estimate, fit, HUD_IDS, hudColors, muzzleTip, onPointer, parseGun, RIFLE, runs } from '../hooks/range'
 
 const half = () => 0.5
 const SEED = 1234
@@ -418,6 +418,56 @@ test('a frame at 130x60 with a 1500-triangle gun draws in under 16 ms, in under 
   let count = 0
   for (let y = 0; y < F.rows; y++) count += runs(F, y).length
   expect(count < 4000).toBe(true)
+})
+
+type El = { type: string; props?: { color?: string; backgroundColor?: string }; children: (El | string)[] }
+
+/** What the module returns for a busy frame at cols x rows: ticks spawn targets, then a click fires (a muzzle flash). */
+function busyTree(cols: number, rows: number) {
+  let tick = () => {}
+  let pointer = (_: unknown) => {}
+  const surface = {
+    columns: cols, rows, isMotionReduced: false, setState() {}, post() {}, onKey() {}, elements: { Box: 'Box', Text: 'Text' },
+    every: (_: number, f: () => void) => { tick = f },
+    onPointer: (f: (e: unknown) => void) => { pointer = f },
+  }
+  const render = () => (Range as unknown as (p: unknown, s: unknown) => El)({ seed: 5, gun: RIFLE }, surface)
+  render()
+  for (let i = 0; i < 150; i++) tick()
+  pointer({ type: 'move', x: cols / 2, y: rows / 2 })
+  pointer({ type: 'down', x: cols / 2, y: rows / 2, button: 'left' })
+  return render()
+}
+
+/** The tree's rows of runs, as `estimate` takes them. */
+const runsOf = (tree: El) =>
+  (tree.children as El[]).map(row => (row.children as El[]).map(t => ({ c: t.props?.color ?? '', bg: t.props?.backgroundColor ?? '', text: (t.children as string[]).join('') })))
+
+for (const [cols, rows] of [[136, 59], [200, 70], [300, 90]] as const) {
+  test(`a busy frame at ${cols}x${rows} serializes to at most ${BUDGET} characters, and the estimate is an upper bound`, async () => {
+    const tree = busyTree(cols, rows)
+    const size = JSON.stringify(tree).length
+    expect(size <= BUDGET).toBe(true)
+    expect(estimate(runsOf(tree)) >= size).toBe(true)
+    expect(tree.children.length).toBe(rows)
+  })
+}
+
+test('the budget loop gives up color depth, then the second pixel, but never the frame; a tiny budget still draws every row', async () => {
+  const g = newGame(seeded(5), 136, 59, RIFLE)
+  const [fine, coarse] = [fit(g, 1e9), fit(g, 1)]
+  expect(fine.rows.length).toBe(59)
+  expect(coarse.rows.length).toBe(59)
+  expect(estimate(coarse.rows) < estimate(fine.rows)).toBe(true)
+  expect(coarse.rows.every(r => r.every(x => x.bg === '' || x.text !== '▀'.repeat(x.text.length)))).toBe(true) // one pixel per cell: no half blocks with a backgroundColor
+})
+
+test('adjacent cells of the same colors are one run, and a half block of one color is a full block with no backgroundColor', async () => {
+  const F = draw(newGame(half, 10, 2))
+  F.ch.fill('▀'); F.col.fill('#112233'); F.bg.fill('#112233')
+  expect(runs(F, 0)).toEqual([{ c: '#112233', bg: '', text: '█'.repeat(10) }])
+  F.bg[3] = '#445566'
+  expect(runs(F, 0).map(r => r.text)).toEqual(['███', '▀', '██████'])
 })
 
 test('mounted: /spin game opens the real range pane; pointer, key and ticks keep it mounted and change the frame', async ($, on) => {

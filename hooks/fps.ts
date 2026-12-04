@@ -111,11 +111,16 @@ const c8 = (v: number) => (v < 0 ? 0 : v > 255 ? 255 : v | 0)
 /** Quantizes a color (channels 0-255) to a small integer; hex() gives it back. */
 export const pack = (r: number, g: number, b: number) => ((c8(r) >> SH) << (2 * QB)) | ((c8(g) >> SH) << QB) | (c8(b) >> SH)
 
-const hexes: string[] = []
-const full = (v: number) => Math.round((v * 255) / ((1 << QB) - 1)).toString(16).padStart(2, '0')
-function hex(q: number): string {
+const hexes: string[][] = [] // per bits kept
+const full = (v: number, bits: number) => Math.round((v * 255) / ((1 << bits) - 1)).toString(16).padStart(2, '0')
+/** A packed color as '#rrggbb', keeping only `bits` (<= QB) bits per channel. */
+function hexAt(q: number, bits: number): string {
+  const d = QB - bits
   const m = (1 << QB) - 1
-  return (hexes[q] ??= `#${full(q >> (2 * QB))}${full((q >> QB) & m)}${full(q & m)}`)
+  const r = (q >> (2 * QB)) >> d
+  const g = ((q >> QB) & m) >> d
+  const b = (q & m) >> d
+  return ((hexes[bits] ??= [])[(r << (2 * bits)) | (g << bits) | b] ??= `#${full(r, bits)}${full(g, bits)}${full(b, bits)}`)
 }
 
 // --- the round
@@ -463,14 +468,17 @@ export function renderWorld(g: Game): Frame {
   return F
 }
 
-/** Turns pixels into cells: '▀' with the top pixel as the color and the bottom one as the backgroundColor. */
-export function compose(F: Frame): void {
+/**
+ * Turns pixels into cells: '▀' with the top pixel as the color and the bottom one as the backgroundColor, `bits` bits per channel.
+ * `flat`: one pixel per cell instead: a full block in the top pixel's color, no backgroundColor.
+ */
+export function compose(F: Frame, bits = QB, flat = false): void {
   for (let y = 0; y < F.rows; y++) {
     for (let x = 0; x < F.cols; x++) {
       const i = y * F.cols + x
-      F.col[i] = hex(F.pix[2 * y * F.w + x]!)
-      F.bg[i] = hex(F.pix[(2 * y + 1) * F.w + x]!)
-      F.ch[i] = '▀'
+      F.col[i] = hexAt(F.pix[2 * y * F.w + x]!, bits)
+      F.bg[i] = flat ? '' : hexAt(F.pix[(2 * y + 1) * F.w + x]!, bits)
+      F.ch[i] = flat ? '█' : '▀'
     }
   }
 }

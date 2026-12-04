@@ -353,6 +353,31 @@ test('/spin game opens a focused range pane that closes on Esc, and leaves the s
   expect(stored.shape).toBe(undefined)
 })
 
+test('/spin game reports why the range did not open when ui.open declines', async ($, on) => {
+  on('ui.open', () => ({ value: { isPlaced: false, reason: 'the terminal is too narrow' } }))
+  on('store.set', () => ({ value: undefined }))
+  on('store.get', () => ({ value: undefined }))
+  mock.clock(on)
+  on('command.register', () => ({ value: { command: 'spin' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const text = (await $.command.run({ command: 'spin', args: 'game', presentation: { isFullscreen: true, columns: 120 } } as Parameters<typeof $.command.run>[0])).text
+  expect(text).toContain('Range not open: the terminal is too narrow.')
+  expect(text).not.toContain('Range open')
+})
+
+test('/spin game reports a ui.open that rejects instead of claiming the range opened', async ($, on) => {
+  // no ui.open hook: the engine rejects the call, as it does when another plugin holds the id
+  on('store.set', () => ({ value: undefined }))
+  on('store.get', () => ({ value: undefined }))
+  mock.clock(on)
+  on('command.register', () => ({ value: { command: 'spin' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const text = (await $.command.run({ command: 'spin', args: 'game', presentation: { isFullscreen: true, columns: 120 } } as Parameters<typeof $.command.run>[0])).text
+  expect(text).toMatch(/^Range not open: .+\.$/)
+})
+
 test('the range pane draws a Client for ./range.tsx with the gun mesh, or null with none loaded', async ($, on) => {
   const glb = tetraGlb()
   let loaded = false

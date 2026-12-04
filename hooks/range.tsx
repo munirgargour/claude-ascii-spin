@@ -334,29 +334,74 @@ function drawCrosshair(g: Game, F: Frame, color: string) {
   put(F, x, y + 1, '|', color)
 }
 
-/** The whole frame: world, gun, effects, then the cells, the HUD and the crosshair. */
-export function draw(g: Game): Frame {
+/** The world, gun and effects as pixels. */
+function paint(g: Game): Frame {
   const F = renderWorld(g)
   drawGun(g, F)
   drawMarks(g, F)
   drawShot(g, F)
-  compose(F)
-  const col = hudColors(g.stops, g.t)
-  drawHud(g, F, col)
-  drawCrosshair(g, F, col.cross)
   return F
 }
 
-/** A row as runs of one color pair. */
-export function runs(F: Frame, y: number): { c: string; bg: string; text: string }[] {
-  const out: { c: string; bg: string; text: string }[] = []
+/** The cells (see `compose`), the HUD and the crosshair. */
+function finish(g: Game, F: Frame, bits?: number, flat?: boolean) {
+  compose(F, bits, flat)
+  const col = hudColors(g.stops, g.t)
+  drawHud(g, F, col)
+  drawCrosshair(g, F, col.cross)
+}
+
+/** The whole frame: world, gun, effects, then the cells, the HUD and the crosshair. */
+export function draw(g: Game): Frame {
+  const F = paint(g)
+  finish(g, F)
+  return F
+}
+
+type Run = { c: string; bg: string; text: string }
+
+/** A row as runs of one color pair; a '▀' whose two halves match is a '█' with no backgroundColor, so it joins its neighbors. */
+export function runs(F: Frame, y: number): Run[] {
+  const out: Run[] = []
   for (let x = 0; x < F.cols; x++) {
     const i = y * F.cols + x
+    const c = F.col[i]!
+    const solid = F.ch[i] === '▀' && F.bg[i] === c
+    const bg = solid ? '' : F.bg[i]!
     const last = out[out.length - 1]
-    if (last && last.c === F.col[i] && last.bg === F.bg[i]) last.text += F.ch[i]
-    else out.push({ c: F.col[i]!, bg: F.bg[i]!, text: F.ch[i]! })
+    if (last && last.c === c && last.bg === bg) last.text += solid ? '█' : F.ch[i]
+    else out.push({ c, bg, text: solid ? '█' : F.ch[i]! })
   }
   return out
+}
+
+// What the serialized tree costs beyond the text: measured on JSON.stringify of the module's tree (see the test).
+const RUN_COST = 54 // a Text with a color: 53 plus a character of slack
+const BG_COST = 21 // its backgroundColor key and quotes
+const ROW_COST = 30 // a Box
+const TREE_COST = 70 // the outer Box
+export const BUDGET = 90_000 // the engine refuses a tree of more than 100000 characters
+
+/** An upper bound of the serialized size of the tree for these rows. */
+export const estimate = (rows: Run[][]) =>
+  rows.reduce((n, r) => n + ROW_COST + r.reduce((m, x) => m + RUN_COST + x.c.length + x.text.length + (x.bg ? BG_COST + x.bg.length : 0), 0), TREE_COST)
+
+// Color depth to try, finest first: bits per channel, then one pixel per cell.
+const LEVELS: [number, boolean][] = [[5, false], [4, false], [3, false], [2, false], [2, true]]
+
+/**
+ * The frame as rows of runs, within the budget at any pane size: coarser colors until it fits, last one pixel per cell.
+ * shortcut: a pane of more than ~BUDGET cells cannot fit even so, since the text alone is over; the engine's cap then applies.
+ */
+export function fit(g: Game, budget = BUDGET): { F: Frame; rows: Run[][] } {
+  const F = paint(g)
+  let rows: Run[][] = []
+  for (const [bits, flat] of LEVELS) {
+    finish(g, F, bits, flat)
+    rows = Array.from({ length: F.rows }, (_, y) => runs(F, y))
+    if (estimate(rows) <= budget) break
+  }
+  return { F, rows }
 }
 
 // --- the surface module
@@ -400,11 +445,11 @@ const Range: ClientModule<JsonValue, number> = (props, surface) => {
   if (surface.columns > 0) { g.cols = surface.columns; g.rows = surface.rows }
   g.still = surface.isMotionReduced
   const { Box, Text } = surface.elements
-  const F = draw(g)
+  const { rows } = fit(g)
   return (
     <Box flexDirection="column">
-      {Array.from({ length: F.rows }, (_, y) => (
-        <Box>{runs(F, y).map(r => <Text color={r.c || undefined} backgroundColor={r.bg || undefined}>{r.text}</Text>)}</Box>
+      {rows.map(row => (
+        <Box>{row.map(r => <Text color={r.c || undefined} backgroundColor={r.bg || undefined}>{r.text}</Text>)}</Box>
       ))}
     </Box>
   )
