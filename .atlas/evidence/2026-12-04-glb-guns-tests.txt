@@ -1,0 +1,21 @@
+
+tests/spin.test.tsx:
+(pass) every shape draws a full, non-blank frame that changes as it turns [489.19ms]
+(pass) a shorter slot gets a smaller frame of the right size [6.86ms]
+(pass) /spin rejects an unknown shape and stores a known one [35.12ms]
+(pass) the band leaves the row to the engine while idle [20.86ms]
+(pass) 20 distinct gradients of valid hex stops [1.07ms]
+(pass) gradientColor hits the stops, blends between them and loops [0.21ms]
+(pass) the handgun and knife turn only about Y: the second angle changes nothing [96.60ms]
+(pass) given the full width, the level knife fills it while a tumbling shape keeps its size [52.36ms]
+(pass) a short, wide band tiles the donut and handgun at most 3 times but draws the knife once [74.71ms]
+(pass) randomShape never repeats the shape it is told to avoid [4.87ms]
+(pass) /spin underlay on draws the shape over the whole fullscreen window and frees the band [212.49ms]
+(pass) a .glb parses with its node transforms, and a loaded model draws and joins its group [83.86ms]
+(pass) /spin random base|guns [seconds] picks from that group; guns load from models/guns [21.65ms]
+(pass) layLevel turns a gun about Y so its thinner end, the muzzle, points to +x [0.24ms]
+(pass) guns spin only about Y; a short one is posed and tiled like the handgun, a long one drawn once like the knife [404.77ms]
+
+ 15 pass
+ 0 fail
+Ran 15 tests across 1 file. [1.66s]

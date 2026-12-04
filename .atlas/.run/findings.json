@@ -16,5 +16,23 @@
     "verified_at": "2026-12-03T21:08:12+00:00",
     "verified_by": "atlas:verifier",
     "stamped_by": "lead"
+  },
+  {
+    "id": "taea2578c",
+    "surface": "backend",
+    "category": "correctness",
+    "severity": "medium",
+    "title": "random base|guns and glb guns",
+    "evidence": [
+      "hooks/register.tsx:150-166; tests/spin.test.tsx:224-258"
+    ],
+    "doc_refs": [],
+    "reproduction": "claude plugin test .; bun run real.ts",
+    "proposed_fix": "",
+    "blast_radius": "module",
+    "status": "verified",
+    "verified_at": "2026-12-04T14:54:17+00:00",
+    "verified_by": "atlas:verifier",
+    "stamped_by": "lead"
   }
 ]

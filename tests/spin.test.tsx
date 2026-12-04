@@ -1,7 +1,9 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import { gradientColor, PALETTES, randomPalette } from '../hooks/palettes'
-import { COLS, colsFor, MIN_ROWS, randomShape, renderFrame, renderTiled, ROWS, SHAPES } from '../hooks/shapes'
+import {
+  addGun, COLS, colsFor, GROUPS, layLevel, MIN_ROWS, parseGlb, randomShape, renderFrame, renderTiled, ROWS, SHAPES,
+} from '../hooks/shapes'
 
 test('every shape draws a full, non-blank frame that changes as it turns', async () => {
   for (const shape of SHAPES) {
@@ -172,4 +174,106 @@ test('/spin underlay on draws the shape over the whole fullscreen window and fre
   expect(await shown(await under)).toBe(40) // the whole window
   expect(await shown(await band(false))).toBe(20) // the main screen has no underlay, so the band keeps the shape
   await run('off') // stops the preview's timer before the test ends
+})
+
+// A tetrahedron as a .glb: its mesh node is scaled (2x by default) inside a parent moved +5 on x.
+function tetraGlb(scale = 2): Uint8Array {
+  const bin = new Uint8Array(72)
+  bin.set(new Uint8Array(new Float32Array([1, 1, 1, -1, -1, 1, -1, 1, -1, 1, -1, -1]).buffer), 0)
+  bin.set(new Uint8Array(new Uint16Array([0, 1, 2, 0, 3, 1, 0, 2, 3, 1, 3, 2]).buffer), 48)
+  const json = JSON.stringify({
+    asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0] }],
+    nodes: [{ children: [1], translation: [5, 0, 0] }, { mesh: 0, scale: [scale, scale, scale] }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 4, type: 'VEC3' },
+      { bufferView: 1, componentType: 5123, count: 12, type: 'SCALAR' },
+    ],
+    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 48 }, { buffer: 0, byteOffset: 48, byteLength: 24 }],
+    buffers: [{ byteLength: 72 }],
+  })
+  const text = json + ' '.repeat((4 - (json.length % 4)) % 4) // chunks are 4-byte aligned
+  const out = new Uint8Array(20 + text.length + 8 + bin.length)
+  const dv = new DataView(out.buffer)
+  dv.setUint32(0, 0x46546c67, true) // "glTF"
+  dv.setUint32(4, 2, true)
+  dv.setUint32(8, out.length, true)
+  dv.setUint32(12, text.length, true)
+  dv.setUint32(16, 0x4e4f534a, true) // "JSON"
+  for (let i = 0; i < text.length; i++) out[20 + i] = text.charCodeAt(i)
+  dv.setUint32(20 + text.length, bin.length, true)
+  dv.setUint32(24 + text.length, 0x004e4942, true) // "BIN"
+  out.set(bin, 28 + text.length)
+  return out
+}
+
+test('a .glb parses with its node transforms, and a loaded model draws and joins its group', async () => {
+  const { verts, tris } = parseGlb(tetraGlb())
+  expect(tris.length).toBe(4)
+  expect(verts[0]!.join()).toBe('7,2,2') // scaled 2x, then moved +5 on x
+  let threw = false
+  try { parseGlb(new Uint8Array(40)) } catch { threw = true }
+  expect(threw).toBe(true)
+
+  addGun('tetra', tetraGlb())
+  expect(GROUPS.guns.includes('tetra') && SHAPES.includes('tetra') && !GROUPS.base.includes('tetra')).toBe(true)
+  expect(renderFrame('tetra', 0.5, 0).join('').trim().length > 20).toBe(true)
+  expect(randomShape('a', ['a', 'b'])).toBe('b')
+})
+
+test('/spin random base|guns [seconds] picks from that group; guns load from models/guns', async ($, on) => {
+  const glb = tetraGlb()
+  const stored: Record<string, unknown> = {}
+  on('store.set', (_, e) => {
+    stored[e.key] = e.value
+    return { value: undefined }
+  })
+  on('store.get', () => ({ value: undefined }))
+  const file = (name: string, size: number) => ({ name, kind: 'file' as const, size, mtimeMs: 0, isLink: false })
+  on('fs.list', (_, e) => ({
+    value: e.path.endsWith('/models/guns') ? [file('Pyramid Gun.glb', glb.length), file('CREDITS.md', 9)] : [],
+  }))
+  on('fs.read', (_, e) => {
+    const from = e.offset ?? 0
+    return { value: { base64: glb.subarray(from, from + (e.length ?? glb.length)).toBase64() } }
+  })
+  mock.clock(on)
+  on('command.register', () => ({ value: { command: 'spin' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const run = (args: string) => $.command.run({ command: 'spin', args } as Parameters<typeof $.command.run>[0])
+
+  expect((await run('')).text).toContain('pyramid-gun')
+  for (const bad of ['random guns 0', 'random guns 5 6', 'random tanks 5', 'random base soon']) {
+    expect((await run(bad)).text?.includes('Spinner set') ?? false).toBe(false)
+  }
+  expect((await run('random guns 5')).text).toContain('random guns: a new shape every 5s')
+  expect([stored.shape, stored.group, stored.every].join()).toBe('random,guns,5')
+  expect((await run('random base 3')).text).toContain('random base')
+  expect([stored.shape, stored.group, stored.every].join()).toBe('random,base,3')
+  await run('random')
+  expect(stored.group).toBe('all')
+  expect((await run('pyramid-gun')).text).toContain('Spinner set to pyramid-gun')
+  await run('off')
+})
+
+test('layLevel turns a gun about Y so its thinner end, the muzzle, points to +x', async () => {
+  // 2 m long along z: a tall stock at one end, a thin muzzle at the other, either way round
+  for (const m of [1, -1]) {
+    const { verts, length } = layLevel([[0, 0, -m], [0, 0.5, -m], [0, 0, m], [0, 0.05, m]])
+    expect(length).toBe(2)
+    expect(verts[2]!.join()).toBe('1,0,0')
+    expect(verts[1]!.join()).toBe('-1,0.5,0') // heights are kept: the turn is about Y only
+  }
+})
+
+test('guns spin only about Y; a short one is posed and tiled like the handgun, a long one drawn once like the knife', async () => {
+  addGun('short-gun', tetraGlb(0.05)) // 0.2 m long
+  addGun('long-gun', tetraGlb(0.5)) // 2 m long
+  for (const g of ['short-gun', 'long-gun']) {
+    expect(renderFrame(g, 0.7, 0).join('\n')).toBe(renderFrame(g, 0.7, 2.1).join('\n'))
+  }
+  const once = (g: string) => renderTiled(g, 0.3, 0, 20, 207).join('\n') === renderFrame(g, 0.3, 0, 20, 207).join('\n')
+  expect(once('long-gun')).toBe(true)
+  expect(once('short-gun')).toBe(false)
 })

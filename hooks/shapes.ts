@@ -185,7 +185,7 @@ function tiltZ(samples: Sample[], angle: number): Sample[] {
   const c = Math.cos(angle)
   const s = Math.sin(angle)
   const turn = ([x, y, z]: Vec): Vec => [x * c - y * s, x * s + y * c, z]
-  return samples.map(({ p, n, tint }) => ({ p: turn(p), n: turn(n), tint }))
+  return samples.map(s => ({ ...s, p: turn(s.p), n: turn(s.n) }))
 }
 
 // A traced side silhouette made solid: each labelled part has its own half-width and edge radius (mm),
@@ -260,6 +260,7 @@ function extrudeParts(rle: string[], lengthMm: number, specs: Record<string, Par
 
 // Walther PPK (Bond's .32): traced side outline; widths are published-spec estimates (about 25 mm across
 // the grips). Held in front of you, muzzle angled up 40 degrees.
+const HANDGUN_TILT = (40 * Math.PI) / 180
 const handgun = () =>
   tiltZ(
     extrudeParts(PPK_PARTS, 155, {
@@ -271,7 +272,7 @@ const handgun = () =>
       g: { half: 12.5, round: 6 }, // grip panels, the widest part
       m: { half: 9, round: 3 }, // magazine base and finger rest
     }),
-    (40 * Math.PI) / 180,
+    HANDGUN_TILT,
   )
 
 const star = () =>
@@ -355,14 +356,19 @@ const klein = () =>
     return [r * Math.cos(a), Math.sin(a / 2) * Math.sin(b) + Math.cos(a / 2) * Math.sin(2 * b), r * Math.sin(a)]
   }, 500, 160, true))
 
-const BUILDERS = { donut: torus, cube, globe, pyramid, diamond, star, knot, spring, klein, knife, handgun }
-export type ShapeName = keyof typeof BUILDERS
-export const SHAPES = Object.keys(BUILDERS) as ShapeName[]
+const BUILDERS: Record<string, () => Sample[]> = {
+  donut: torus, cube, globe, pyramid, diamond, star, knot, spring, klein, knife, handgun,
+}
+export type ShapeName = string
+/** base: the built-in shapes; guns: models added by addGun. */
+export const GROUPS = { base: Object.keys(BUILDERS), guns: [] as ShapeName[] }
+export type Group = keyof typeof GROUPS
+export const SHAPES: ShapeName[] = [...GROUPS.base]
 
-/** A random shape other than `not`, so random mode never repeats the shape it just showed. */
-export function randomShape(not?: ShapeName): ShapeName {
-  const pool = SHAPES.filter(s => s !== not)
-  return pool[Math.floor(Math.random() * pool.length)] ?? SHAPES[0]!
+/** A random shape from `pool` other than `not`, so random mode never repeats the shape it just showed. */
+export function randomShape(not?: ShapeName, pool: ShapeName[] = SHAPES): ShapeName {
+  const left = pool.filter(s => s !== not)
+  return left[Math.floor(Math.random() * left.length)] ?? pool[0] ?? SHAPES[0]!
 }
 // Shapes that keep their pose and turn only about the vertical (Y) axis.
 const Y_ONLY = new Set<ShapeName>(['handgun', 'knife']) // knife rests level, edge down
@@ -370,7 +376,11 @@ const Y_ONLY = new Set<ShapeName>(['handgun', 'knife']) // knife rests level, ed
 const cache = new Map<ShapeName, Sample[]>()
 function samples(name: ShapeName): Sample[] {
   let s = cache.get(name)
-  if (!s) cache.set(name, (s = BUILDERS[name]()))
+  if (!s) {
+    // a model's points run to tens of MB, so keep only the one on screen
+    if (GROUPS.guns.includes(name)) for (const g of GROUPS.guns) cache.delete(g)
+    cache.set(name, (s = BUILDERS[name]!()))
+  }
   return s
 }
 
@@ -443,4 +453,169 @@ const MAX_TILES = 3 // more copies squeeze each one narrower than it reads well
 export function renderTiled(name: ShapeName, a: number, b: number, rows: number, cols: number): string[] {
   const n = NO_TILE.has(name) ? 1 : Math.min(MAX_TILES, Math.max(1, Math.floor(cols / colsFor(rows))))
   return renderFrame(name, a, b, rows, Math.floor(cols / n)).map(row => row.repeat(n))
+}
+
+// Gun models from binary glTF (.glb) files.
+
+type Mesh = { verts: Vec[]; tris: [number, number, number][] }
+type Mat = number[] // 4x4, column-major as glTF stores it
+type Primitive = { attributes: { POSITION?: number }; indices?: number; mode?: number }
+type Gltf = {
+  extensionsRequired?: string[]
+  scene?: number
+  scenes?: { nodes?: number[] }[]
+  nodes?: { mesh?: number; children?: number[]; matrix?: Mat; translation?: Vec; rotation?: number[]; scale?: Vec }[]
+  meshes?: { primitives: Primitive[] }[]
+  accessors?: { bufferView?: number; byteOffset?: number; componentType: number; count: number; type: string }[]
+  bufferViews?: { byteOffset?: number; byteStride?: number }[]
+}
+const IDENTITY: Mat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+const mul = (a: Mat, b: Mat): Mat =>
+  IDENTITY.map((_, i) => {
+    const [c, r] = [Math.floor(i / 4), i % 4]
+    return a[r]! * b[c * 4]! + a[4 + r]! * b[c * 4 + 1]! + a[8 + r]! * b[c * 4 + 2]! + a[12 + r]! * b[c * 4 + 3]!
+  })
+// A node's own transform: its matrix, or translation x rotation (a quaternion) x scale.
+function local(n: NonNullable<Gltf['nodes']>[number]): Mat {
+  if (n.matrix) return n.matrix
+  const [tx, ty, tz] = n.translation ?? [0, 0, 0]
+  const [x = 0, y = 0, z = 0, w = 1] = n.rotation ?? []
+  const [sx, sy, sz] = n.scale ?? [1, 1, 1]
+  return [
+    (1 - 2 * (y * y + z * z)) * sx, 2 * (x * y + z * w) * sx, 2 * (x * z - y * w) * sx, 0,
+    2 * (x * y - z * w) * sy, (1 - 2 * (x * x + z * z)) * sy, 2 * (y * z + x * w) * sy, 0,
+    2 * (x * z + y * w) * sz, 2 * (y * z - x * w) * sz, (1 - 2 * (x * x + y * y)) * sz, 0,
+    tx, ty, tz, 1,
+  ]
+}
+
+/** The triangles of a .glb file's default scene, every node's transform applied. Throws on what it cannot read. */
+export function parseGlb(bytes: Uint8Array): Mesh {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (bytes.byteLength < 20 || dv.getUint32(0, true) !== 0x46546c67) throw new Error('not a .glb file')
+  let gltf: Gltf | undefined
+  let bin = -1 // where the binary chunk's data starts
+  for (let o = 12; o + 8 <= bytes.byteLength; o += 8 + dv.getUint32(o, true)) {
+    const type = dv.getUint32(o + 4, true)
+    if (type === 0x4e4f534a) gltf = JSON.parse(new TextDecoder().decode(bytes.subarray(o + 8, o + 8 + dv.getUint32(o, true))))
+    else if (type === 0x004e4942) bin = o + 8
+  }
+  if (!gltf || bin < 0) throw new Error('no JSON or binary chunk')
+  if (gltf.extensionsRequired?.length) throw new Error(`needs ${gltf.extensionsRequired.join(', ')}; export it uncompressed`)
+  const doc = gltf
+  const SIZE: Record<number, number> = { 5121: 1, 5123: 2, 5125: 4, 5126: 4 } // u8, u16, u32, f32
+  const accessor = (i: number) => {
+    const a = doc.accessors?.[i]
+    const view = a?.bufferView === undefined ? undefined : doc.bufferViews?.[a.bufferView]
+    const size = SIZE[a?.componentType ?? 0]
+    if (!a || !view || !size) throw new Error(`accessor ${i} is sparse, empty or of an unknown type`)
+    const base = bin + (view.byteOffset ?? 0) + (a.byteOffset ?? 0)
+    const stride = view.byteStride ?? size * (a.type === 'VEC3' ? 3 : 1)
+    const get = a.componentType === 5126 ? (p: number) => dv.getFloat32(p, true)
+      : size === 1 ? (p: number) => dv.getUint8(p)
+      : size === 2 ? (p: number) => dv.getUint16(p, true)
+      : (p: number) => dv.getUint32(p, true)
+    return { count: a.count, at: (k: number, c = 0) => get(base + k * stride + c * size) }
+  }
+  const mesh: Mesh = { verts: [], tris: [] }
+  // one primitive's triangles, its points moved by the node's transform m
+  const addPrimitive = (prim: Primitive, m: Mat) => {
+    if ((prim.mode ?? 4) !== 4 || prim.attributes.POSITION === undefined) return // only plain triangle lists
+    const pos = accessor(prim.attributes.POSITION)
+    const first = mesh.verts.length
+    for (let k = 0; k < pos.count; k++) {
+      const [x, y, z] = [pos.at(k, 0), pos.at(k, 1), pos.at(k, 2)]
+      mesh.verts.push([0, 1, 2].map(r => m[r]! * x + m[4 + r]! * y + m[8 + r]! * z + m[12 + r]!) as Vec)
+    }
+    const idx = prim.indices === undefined ? undefined : accessor(prim.indices)
+    const at = (k: number) => first + (idx ? idx.at(k) : k)
+    for (let k = 0; k + 2 < (idx ?? pos).count; k += 3) mesh.tris.push([at(k), at(k + 1), at(k + 2)])
+  }
+  const walk = (i: number, parent: Mat, depth: number) => {
+    const node = doc.nodes?.[i]
+    if (!node || depth > 64) return // a malformed file could loop
+    const m = mul(parent, local(node))
+    for (const prim of node.mesh === undefined ? [] : (doc.meshes?.[node.mesh]?.primitives ?? [])) addPrimitive(prim, m)
+    for (const c of node.children ?? []) walk(c, m, depth + 1)
+  }
+  for (const root of doc.scenes?.[doc.scene ?? 0]?.nodes ?? []) walk(root, IDENTITY, 0)
+  if (mesh.tris.length === 0) throw new Error('no triangles')
+  return mesh
+}
+
+// Points spread over a mesh's surface, scaled to radius 1; lit from either face, as a model's winding varies.
+function meshSamples({ verts, tris }: Mesh): Sample[] {
+  const lo: Vec = [Infinity, Infinity, Infinity]
+  const hi: Vec = [-Infinity, -Infinity, -Infinity]
+  for (const p of verts) for (let i = 0; i < 3; i++) { lo[i] = Math.min(lo[i]!, p[i]!); hi[i] = Math.max(hi[i]!, p[i]!) }
+  const c: Vec = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2]
+  let r = 0
+  for (const p of verts) r = Math.max(r, Math.hypot(...sub(p, c))) // a loop: spreading 100k+ points overflows the stack
+  const k = 1 / r
+  const v = verts.map(p => [(p[0] - c[0]) * k, (p[1] - c[1]) * k, (p[2] - c[2]) * k] as Vec)
+  const areaOf = (a: Vec, b: Vec, d: Vec) => Math.hypot(...cross(sub(b, a), sub(d, a))) / 2
+  let area = 0
+  for (const [i, j, l] of tris) area += areaOf(v[i]!, v[j]!, v[l]!)
+  // points by area, not edge length, so long thin triangles cost no more than their size; about 250k in all
+  const perArea = 250_000 / area
+  const out: Sample[] = []
+  let carry = 0 // fractions of a point carried on, so a run of tiny triangles still gets its share
+  for (const [i, j, l] of tris) {
+    const [a, b, d] = [v[i]!, v[j]!, v[l]!]
+    const n = norm(cross(sub(b, a), sub(d, a)))
+    carry += areaOf(a, b, d) * perArea
+    for (let q = 0; q < Math.floor(carry); q++) {
+      // an R2 low-discrepancy point in the unit square, folded into the triangle: even, with no clumps
+      let u = (0.5 + q * 0.7548776662) % 1
+      let w = (0.5 + q * 0.569840291) % 1
+      if (u + w > 1) [u, w] = [1 - u, 1 - w]
+      out.push({ p: [a[0] + u * (b[0] - a[0]) + w * (d[0] - a[0]), a[1] + u * (b[1] - a[1]) + w * (d[1] - a[1]), a[2] + u * (b[2] - a[2]) + w * (d[2] - a[2])], n, tint: 1, two: true })
+    }
+    carry -= Math.floor(carry)
+  }
+  return out
+}
+
+const SHORT_GUN_M = 0.5 // glTF lengths are metres: a pistol is about 0.3, an SMG 0.5 and up
+
+/**
+ * Turns a gun about Y so its barrel runs along +x, muzzle (the thinner end) to the right, as the knife lies.
+ * Returns the posed points and the gun's length.
+ */
+export function layLevel(verts: Vec[]): { verts: Vec[]; length: number } {
+  const span = (i: number) => {
+    let [lo, hi] = [Infinity, -Infinity]
+    for (const p of verts) [lo, hi] = [Math.min(lo, p[i]!), Math.max(hi, p[i]!)]
+    return [lo, hi] as const
+  }
+  const [x0, x1] = span(0)
+  const [z0, z1] = span(2)
+  const axis = x1 - x0 >= z1 - z0 ? 0 : 2
+  const [lo, hi] = axis === 0 ? [x0, x1] : [z0, z1]
+  const end = (hi - lo) * 0.15
+  const height = (near: (t: number) => boolean) => {
+    let [lo, hi] = [Infinity, -Infinity]
+    for (const p of verts) if (near(p[axis]!)) [lo, hi] = [Math.min(lo, p[1]), Math.max(hi, p[1])]
+    return hi > lo ? hi - lo : 0
+  }
+  const s = height(t => t > hi - end) <= height(t => t < lo + end) ? 1 : -1 // 1: the muzzle is at the high end
+  const turn = ([x, y, z]: Vec): Vec => (axis === 0 ? [s * x, y, s * z] : [s * z, y, -s * x])
+  return { verts: verts.map(turn), length: hi - lo }
+}
+
+/**
+ * Adds a .glb gun as shape `name` in the guns group, spinning only about Y: a short one is held like the
+ * handgun (muzzle up 40 degrees), a long one lies level like the knife and is drawn once, not tiled.
+ * A name already taken is left as it is.
+ */
+export function addGun(name: ShapeName, bytes: Uint8Array) {
+  if (name in BUILDERS) return
+  const { tris, verts } = parseGlb(bytes)
+  const { verts: level, length } = layLevel(verts)
+  const short = length < SHORT_GUN_M
+  BUILDERS[name] = () => (short ? tiltZ(meshSamples({ verts: level, tris }), HANDGUN_TILT) : meshSamples({ verts: level, tris }))
+  Y_ONLY.add(name)
+  if (!short) NO_TILE.add(name)
+  GROUPS.guns.push(name)
+  SHAPES.push(name)
 }
