@@ -1,6 +1,6 @@
 # Ideas: a taller spinner with the prompt kept at the bottom
 
-Status: ideas only, nothing built. Written 2026-12-03.
+Status: option 1 built as `/spin underlay on` (2026-12-04); option 2 not built. Written 2026-12-03.
 
 ## The problem
 

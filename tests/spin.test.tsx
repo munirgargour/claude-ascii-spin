@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 import { gradientColor, PALETTES, randomPalette } from '../hooks/palettes'
 import { COLS, colsFor, MIN_ROWS, randomShape, renderFrame, renderTiled, ROWS, SHAPES } from '../hooks/shapes'
@@ -28,9 +28,7 @@ test('/spin rejects an unknown shape and stores a known one', async ($, on) => {
     return { value: undefined }
   })
   on('store.get', () => ({ value: undefined }))
-  // timers stand in for the engine's; random mode starts its preview
-  on('clock.every', () => ({ value: undefined }))
-  on('clock.after', () => ({ value: undefined }))
+  mock.clock(on) // held timers: an instant one would spin the preview's ticks past the test's end
   on('command.register', () => ({ value: { command: 'spin' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -134,4 +132,44 @@ test('randomShape never repeats the shape it is told to avoid', async () => {
     expect(next === shape).toBe(false)
     expect(SHAPES.includes(next)).toBe(true)
   }
+})
+
+test('/spin underlay on draws the shape over the whole fullscreen window and frees the band', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  on('command.register', () => ({ value: { command: 'spin' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine</Text>
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const run = (args: string) =>
+    $.command.run({ command: 'spin', args, presentation: { isFullscreen: true, columns: 120 } } as Parameters<
+      typeof $.command.run
+    >[0])
+  expect((await run('underlay maybe')).text).toContain('Unknown choice')
+  expect((await run('underlay on')).text).toContain('Underlay on')
+
+  // one surface at a time, each given two ticks: the first learns its size, the next draws at it
+  const props = { isWorking: true, view: {} }
+  const band = (isFullscreen: boolean) =>
+    $.ui.mount({
+      plugin: 'ascii-spin', component: 'AbovePrompt', surface: 'terminal',
+      viewport: { columns: 120, rows: 40, isFullscreen },
+      props: { ...props, hasSurvey: false, isCollapsed: false, maxRows: 20, bodyColumns: 120, scroll: { offset: 0, bodyRows: 20 } },
+    })
+  const shown = async (ui: Pick<Awaited<ReturnType<typeof band>>, 'findAll' | 'unmount'>) => {
+    await clock.advance(250)
+    const rows = (await ui.findAll({ type: 'Text' })).filter(t => t.text !== 'engine').length // every plugin gets its own layer
+    await ui.unmount()
+    return rows
+  }
+  expect(await shown(await band(true))).toBe(0) // fullscreen: the band is left to the engine
+  const under = $.ui.mount({
+    plugin: 'ascii-spin', component: 'Underlay', surface: 'terminal', props: { ...props, columns: 120, rows: 40 },
+  })
+  expect(await shown(await under)).toBe(40) // the whole window
+  expect(await shown(await band(false))).toBe(20) // the main screen has no underlay, so the band keeps the shape
+  await run('off') // stops the preview's timer before the test ends
 })
