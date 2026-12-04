@@ -2,15 +2,13 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface as Engine, Register, Timer } from 'claude-code'
 
 import { gradientColor, randomPalette } from './palettes'
-import { addGun, COLS, GROUPS, MIN_ROWS, randomShape, renderTiled, ROWS, SHAPES } from './shapes'
+import { addGun, COLS, GROUPS, MIN_ROWS, randomShape, renderFrame, renderTiled, ROWS, SHAPES } from './shapes'
 import type { Group, ShapeName } from './shapes'
 
 // Empty frame = band hidden.
 const frame = atom({ plugin: 'ascii-spin', key: 'frame' } as const, [])
-// True while a main-agent turn runs (or the game preview shows); the game band draws only then.
-const playing = atom({ plugin: 'ascii-spin', key: 'playing' } as const, false)
 
-const STORE_KEY = 'shape' // a ShapeName, 'random', 'game' or 'off'
+const STORE_KEY = 'shape' // a ShapeName, 'random' or 'off'
 const EVERY_KEY = 'every' // seconds between shapes in random mode
 const GROUP_KEY = 'group' // which shapes random mode picks from: 'all', 'base' or 'guns'
 const UNDERLAY_KEY = 'underlay' // 'on' draws behind the fullscreen window instead of in the band
@@ -23,7 +21,7 @@ const CHUNK = 4 * 1024 * 1024 // the most one $.fs.read returns
 // Module state: a reload starts it over, and session.start clears the frame.
 let tick: Timer | undefined
 let preview: Timer | undefined
-type Choice = ShapeName | 'random' | 'game' | 'off'
+type Choice = ShapeName | 'random' | 'off'
 let shape: Choice = 'donut'
 let every = DEFAULT_EVERY
 let group: Group | 'all' = 'all'
@@ -39,7 +37,6 @@ let bandRows = 0 // lines the plugins' band rows take, from AbovePromptList
 
 function start($: Engine) {
   if (tick || shape === 'off') return
-  if (shape === 'game') return // the range runs its own timers
   const isRandom = shape === 'random'
   const pool = group === 'all' ? SHAPES : GROUPS[group]
   let name = shape === 'random' ? randomShape(undefined, pool) : shape
@@ -106,7 +103,6 @@ async function stop($: Engine) {
   preview?.cancel()
   tick?.cancel()
   tick = undefined
-  await update($, playing, () => false)
   await update($, frame, () => [])
 }
 
@@ -144,18 +140,35 @@ async function setUnderlay($: Engine, on: boolean, isFullscreen: boolean) {
 async function showPreview($: Engine) {
   await stop($)
   start($)
-  if (shape === 'game') await update($, playing, () => true)
   preview = $.clock.after(PREVIEW_MS, () => void stop($))
 }
 
-const MIN_GAME_ROWS = 8
-const MAX_GAME_ROWS = 20
+const RANGE = 'range'
+const GUN_ROWS = 14
+const GUN_MAX = { rows: 16, cols: 48 }
+// What the open range is given: drawn once per open, not per render.
+let range: { seed: number; gun: { name: string; rows: string[] } | null } | undefined
+
+// A random loaded gun drawn muzzle-left and a little into the screen, blank rows and columns trimmed.
+function newRange() {
+  const name = GROUPS.guns[Math.floor(Math.random() * GROUPS.guns.length)]
+  let gun = null
+  if (name) {
+    const all = renderFrame(name, Math.PI + 0.35, 0, GUN_ROWS)
+    const top = all.findIndex(r => r.trim())
+    const rows = top < 0 ? [] : all.slice(top, all.findLastIndex(r => r.trim()) + 1)
+    const left = Math.min(...rows.map(r => r.length - r.trimStart().length))
+    const right = Math.max(...rows.map(r => r.trimEnd().length))
+    gun = { name, rows: rows.slice(0, GUN_MAX.rows).map(r => r.slice(left, right).slice(0, GUN_MAX.cols)) }
+  }
+  return { seed: Math.floor(Math.random() * 2 ** 31), gun }
+}
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await loadGuns($) // before the saved shape is checked, since it may be a gun
     const saved = await $.store.get(STORE_KEY)
-    if (saved === 'off' || saved === 'random' || saved === 'game' || SHAPES.includes(saved as ShapeName)) shape = saved as Choice
+    if (saved === 'off' || saved === 'random' || SHAPES.includes(saved as ShapeName)) shape = saved as Choice
     const savedEvery = Number(await $.store.get(EVERY_KEY))
     if (savedEvery >= 1 && savedEvery <= MAX_EVERY) every = savedEvery
     underlay = (await $.store.get(UNDERLAY_KEY)) === 'on'
@@ -183,7 +196,12 @@ export const register: Register = on => {
     if (arg === 'random') {
       const refused = await setRandom($, [secs, ...extra])
       if (refused) return { text: refused }
-    } else if (secs !== undefined || (arg !== 'off' && arg !== 'game' && !SHAPES.includes(arg))) {
+    } else if (arg === 'game' && secs === undefined) {
+      // a launcher: the stored spinner shape stays as it was
+      range = newRange()
+      await $.ui.open({ id: RANGE, title: 'ascii-spin range', focus: true, closeOnEscape: true })
+      return { text: 'Range open: click to shoot, r reloads, Esc closes.' }
+    } else if (secs !== undefined || (arg !== 'off' && !SHAPES.includes(arg))) {
       return { text: `Unknown choice "${e.args.trim()}". ${shapes} ${usage}` }
     }
     shape = arg as Choice
@@ -193,7 +211,6 @@ export const register: Register = on => {
       return { text: 'Spinner off.' }
     }
     await showPreview($)
-    if (shape === 'game') return { text: 'Spinner set to game: a firing range in the band while Claude works. Click to shoot, r reloads.' }
     const set = shape === 'random' ? `${randomText()}: a new shape every ${every}s while Claude works` : shape
     return { text: `Spinner set to ${set}.${sizeNote()}` }
   })
@@ -202,7 +219,6 @@ export const register: Register = on => {
     if (e.agentId === undefined) {
       preview?.cancel()
       start($)
-      await update($, playing, () => true)
     }
     return next(e)
   })
@@ -213,13 +229,6 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    if (shape === 'game') {
-      // the range is a Client that the surface module in range.tsx draws; the underlay hears no pointer, so it always draws here
-      if (!(await read($, playing)) || e.props.hasSurvey || e.props.maxRows < MIN_GAME_ROWS) return next(e)
-      if (e.surface !== 'terminal') return next(e) // Client is terminal-only
-      const { Client } = $.ui.resolve(e)
-      return <Client key="range" module="./range.tsx" width="100%" height={Math.min(e.props.maxRows, MAX_GAME_ROWS)} props={{}} />
-    }
     if (underlay && e.viewport?.isFullscreen) return next(e) // the Underlay hook draws it instead
     fit = Math.min(ROWS, e.props.maxRows)
     fitCols = Math.max(1, e.props.bodyColumns - 1) // full width; each shape scales to whichever limit it meets first
@@ -237,6 +246,17 @@ export const register: Register = on => {
     bandRows = e.props.rows.reduce((n, r) => n + bandLines(r.tree), 0)
     return next(e)
   })
+  // Esc (or the pane's close) ends the range; the last score stays on the status line
+  on('ui.close', ($, e, next) => {
+    if (e.id === RANGE) range = undefined
+    return next(e)
+  })
+  on('ui.render', { component: 'Pane', requestId: RANGE }, ($, e, next) => {
+    if (e.surface !== 'terminal') return next(e) // only the terminal has a Client
+    const { Client } = $.ui.resolve(e)
+    range ??= newRange()
+    return <Client key="range" module="./range.tsx" width="100%" height={e.props.scroll.bodyRows} props={range} />
+  })
   // the range posts its score after each kill
   on('ui.message', ($, e, next) => {
     const d = e.data as Record<string, unknown> | null
@@ -250,7 +270,7 @@ export const register: Register = on => {
   })
   // fullscreen only: a layer behind the whole window; text and borders always win over it
   on('ui.render', { component: 'Underlay' }, async ($, e, next) => {
-    if (!underlay || shape === 'game') return next(e)
+    if (!underlay) return next(e)
     fit = e.props.rows - bandRows
     fitCols = Math.max(1, e.props.columns - 1)
     if (fit < MIN_ROWS) return next(e)

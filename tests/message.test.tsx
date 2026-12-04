@@ -3,17 +3,18 @@ import type { TestBody } from 'claude-code/testing'
 
 const GOOD = { kills: 3, hs: 1, shots: 8, hits: 4, money: 900 }
 const props = {
-  isWorking: true, view: {}, hasSurvey: false, isCollapsed: false, maxRows: 20, bodyColumns: 80,
-  scroll: { offset: 0, bodyRows: 20 },
-}
+  title: 'ascii-spin range', isFocused: true, bodyColumns: 80, placement: 'dock',
+  scroll: { offset: 0, bodyRows: 20 }, view: {},
+} as const
 
-// sets /spin game, mounts the range, posts each payload as its surface does, returns every status line set
+// runs /spin game, mounts the range pane, posts each payload as its surface does, returns every status line set
 async function statuses($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], payloads: unknown[]) {
   const seen: (string | undefined)[] = []
   on('ui.status', (_, e, next) => {
     seen.push(e.text)
     return next(e)
   })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
   on('store.set', () => ({ value: undefined }))
   on('store.get', () => ({ value: undefined }))
   mock.clock(on)
@@ -25,7 +26,7 @@ async function statuses($: Parameters<TestBody>[0], on: Parameters<TestBody>[1],
   })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'spin', args: 'game' } as Parameters<typeof $.command.run>[0])
-  const ui = await $.ui.mount({ plugin: 'ascii-spin', component: 'AbovePrompt', surface: 'terminal', props })
+  const ui = await $.ui.mount({ plugin: 'ascii-spin', component: 'Pane', requestId: 'range', surface: 'terminal', props })
   // NaN and Infinity are not JSON: the engine may refuse them before the hook sees them
   for (const p of payloads) await ui.post(p as never).catch(() => {})
   await ui.unmount()

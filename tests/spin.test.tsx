@@ -325,41 +325,70 @@ test('guns spin only about Y; a short one is posed and tiled like the handgun, a
   expect(once('short-gun')).toBe(false)
 })
 
-test('/spin game is stored, and the band draws the range only while playing', async ($, on) => {
+const PANE = {
+  plugin: 'ascii-spin', component: 'Pane', requestId: 'range', surface: 'terminal',
+  props: { title: 'ascii-spin range', isFocused: true, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 20 }, view: {} },
+} as const
+
+test('/spin game opens a focused range pane that closes on Esc, and leaves the stored shape alone', async ($, on) => {
   const stored: Record<string, unknown> = {}
+  const opened: unknown[] = []
   on('store.set', (_, e) => {
     stored[e.key] = e.value
     return { value: undefined }
   })
+  on('store.get', (_, e) => ({ value: e.key === 'shape' ? 'game' : undefined })) // v0.2.0 stored 'game'
+  on('ui.open', (_, e) => {
+    opened.push(e)
+    return { value: { isPlaced: true } }
+  })
+  mock.clock(on)
+  on('command.register', () => ({ value: { command: 'spin' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const run = (args: string) => $.command.run({ command: 'spin', args } as Parameters<typeof $.command.run>[0])
+  expect((await run('')).text).toContain('Current: donut') // the stored 'game' falls back to the default
+  expect((await run('game')).text).toContain('Range open')
+  expect(opened).toMatchObject([{ id: 'range', focus: true, closeOnEscape: true }])
+  expect(stored.shape).toBe(undefined)
+})
+
+test('the range pane draws a Client for ./range.tsx with the gun as rows, or null with none loaded', async ($, on) => {
+  const glb = tetraGlb()
+  let loaded = false
+  const file = { name: 'Pyramid Gun.glb', kind: 'file' as const, size: glb.length, mtimeMs: 0, isLink: false }
+  on('fs.list', (_, e) => ({ value: loaded && e.path.endsWith('/models/guns') ? [file] : [] }))
+  on('fs.read', (_, e) => {
+    const from = e.offset ?? 0
+    // the runtime has toBase64 but the es2023 lib does not declare it
+    return { value: { base64: (glb.subarray(from, from + (e.length ?? glb.length)) as unknown as { toBase64(): string }).toBase64() } }
+  })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('store.set', () => ({ value: undefined }))
   on('store.get', () => ({ value: undefined }))
   mock.clock(on)
   on('command.register', () => ({ value: { command: 'spin' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('ui.render', ($, e) => {
-    const { Text } = $.ui.resolve(e)
-    return <Text>engine</Text>
-  })
-  on('turn.start', () => ({ turnId: 't' }))
-  on('turn.complete', () => ({ text: '' }))
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const start = () => $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   const run = (args: string) => $.command.run({ command: 'spin', args } as Parameters<typeof $.command.run>[0])
-  expect((await run('game')).text).toContain('Spinner set to game')
-  expect(stored.shape).toBe('game')
-
-  const drawn = async (maxRows: number) => {
-    const ui = await $.ui.mount({
-      plugin: 'ascii-spin', component: 'AbovePrompt', surface: 'terminal',
-      props: { isWorking: true, view: {}, hasSurvey: false, isCollapsed: false, maxRows, bodyColumns: 80, scroll: { offset: 0, bodyRows: maxRows } },
-    })
-    const found = (await ui.find({ type: 'Client' })) !== undefined
+  const client = async () => {
+    const ui = await $.ui.mount(PANE)
+    const c = await ui.find({ type: 'Client' })
     await ui.unmount()
-    return found
+    return c?.props as { module: string; props: { seed: number; gun: { name: string; rows: string[] } | null } } | undefined
   }
-  expect(await drawn(20)).toBe(true) // the preview counts as playing
-  expect(await drawn(6)).toBe(false) // too short for the range
-  await $.turn.complete({} as Parameters<typeof $.turn.complete>[0])
-  expect(await drawn(20)).toBe(false)
-  await $.turn.start({} as Parameters<typeof $.turn.start>[0])
-  expect(await drawn(20)).toBe(true)
-  await run('off')
+
+  await start()
+  await run('game')
+  const none = await client()
+  expect(none?.module).toBe('hooks/range.tsx') // the engine resolves ./range.tsx against the plugin root
+  expect(none?.props.gun).toBe(null)
+
+  loaded = true
+  await start() // the hooks module loads the guns at session start
+  await run('game')
+  const gun = (await client())?.props.gun
+  expect(gun?.name).toBe('pyramid-gun')
+  expect(gun!.rows.length > 0 && gun!.rows.length <= 16 && gun!.rows.every(r => r.length <= 48)).toBe(true)
+  expect(gun!.rows.join('').trim().length > 0).toBe(true)
 })

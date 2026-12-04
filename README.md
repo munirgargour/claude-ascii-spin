@@ -26,7 +26,7 @@ claude plugin install ascii-spin --marketplace munirgargour/claude-ascii-spin
 | `/spin <shape>` | Switches shape and plays a 3-second preview |
 | `/spin random [seconds]` | Switches to a different random shape every so many seconds while Claude works (default 10, from 1 to 3600) |
 | `/spin random base [seconds]` / `/spin random guns [seconds]` | The same, picking only from the base shapes or only from the gun models |
-| `/spin game` | While Claude works, turns the band into a small firing range: targets appear near the horizon, click to shoot (head row scores double), `r` or a right click reloads. A random weapon and color scheme each round. Always drawn in the band, since the underlay hears no pointer |
+| `/spin game` | Opens a first-person firing range in a focused pane: a gun on the right (a random one of the loaded guns), boxes and targets in 3D ahead. Click to shoot, `r` reloads, Esc closes it. It does not change the spinner shape |
 | `/spin underlay on` / `off` | In the fullscreen layout, draws the shape across the whole window, behind the conversation, instead of in the band above the prompt (see Size) |
 | `/spin off` | Turns it off |
 
@@ -34,7 +34,7 @@ Base shapes: `donut`, `cube`, `globe`, `pyramid`, `diamond`, `star`, `knot` (tre
 
 Guns: `ak47`, `awp`, `deagle`, `m249`, `m4a1s`, `mp5sd`, one for each `.glb` file in `models/guns/` (the file name is the shape name). They spin only about the vertical axis. A gun shorter than 0.5 m is held like the handgun, muzzle tipped up 40 degrees, while a longer one lies level like the knife and is drawn once across the band. To add a gun, drop an uncompressed `.glb` (no Draco or meshopt compression) into `models/guns/` and start a new session. A file the mod cannot read is skipped, with a log line saying why.
 
-Your choice, including random mode, its interval, game mode and the underlay setting, is remembered across sessions.
+Your choice, including random mode, its interval and the underlay setting, is remembered across sessions.
 
 ## Size
 
@@ -57,7 +57,7 @@ The normal layout lets the shape grow taller, but when it disappears at the end 
 Every shape is a cloud of surface points with normals. Each frame rotates them, projects them with a depth buffer, and picks a character from `.,-~:;=!*#$@` by how much each point faces the light. Tubes (knot, spring) are wrapped around a curve, and the Klein bottle comes from a formula and is lit from both faces, since it has no single outside. Gun models are read from their `.glb` triangles, every node transform applied, and about 250k points are spread over each surface by area. Flat outlines (star, knife) are given thickness with side walls; the handgun is traced from a photo's silhouette, and each of its parts gets its own width and rounded edges.
 
 - `hooks/register.tsx`: the turn hooks, the `/spin` command, the band above the prompt and the fullscreen underlay
-- `hooks/range.tsx`: the firing-range game (`/spin game`), a surface module
+- `hooks/range.tsx`: the first-person firing range (`/spin game`), a surface module shown in a pane
 - `hooks/shapes.ts`: the shapes and the renderer
 - `hooks/palettes.ts`: the 20 gradients
 - `hooks/ppk-mask.ts`: the traced handgun silhouette
