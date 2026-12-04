@@ -1,7 +1,7 @@
 import { gradientColor, PALETTES } from './palettes'
 
 // The pure side of the `/spin game` range: a fixed eye at 1.6 m looking down +z (a little downward), over
-// crates and pop-up targets, ray-cast per pixel (two per cell row) and drawn in ASCII: each cell is one character
+// crates and round red-and-white targets moving on Lissajous tracks, ray-cast per pixel (two per cell row) and drawn in ASCII: each cell is one character
 // (a brightness ramp, or a texture glyph by surface) in one foreground color, no backgroundColor. Randomness is a
 // parameter, so tests drive it without mounting. The surface module (range.tsx) adds input, the gun, the HUD and
 // the composition.
@@ -12,10 +12,20 @@ export type GunMesh = { name: string; lengthM: number; min: number[]; max: numbe
 /** `gap`: ms between shots; `auto`: holding the button keeps firing. */
 export type Weapon = { name: string; mag: number; reserve: number; gap: number; auto: boolean }
 export type Crate = { x0: number; x1: number; z0: number; z1: number; h: number; hue: number }
-/** A person walking to the waypoint (wx, wz) at `speed` m/s, facing `yaw`; `phase` is the stride; `dead`: ms since it was shot (it is falling). */
-export type Target = { id: number; x: number; z: number; yaw: number; speed: number; wx: number; wz: number; phase: number; dead?: number }
+/**
+ * A bullseye (a thin disc on a post) moving on its own track: x = cx + ax*sin(wx*age + px), z likewise (w in rad/ms, `age` in ms),
+ * always inside `box` [x0, x1, z0, z1]. `n` is the face's unit normal (it wobbles); `dead`: ms since it was hit (it flips flat).
+ */
+export type Target = {
+  id: number; x: number; z: number; cx: number; cz: number; ax: number; az: number; wx: number; wz: number; px: number; pz: number
+  age: number; n: [number, number, number]; box: number[]; dead?: number
+}
 /** `hit`: a marker at pixel (x, y); `dust`: a puff at the world point `w`, re-projected each frame. */
 export type Mark = { kind: 'hit' | 'dust'; x: number; y: number; ttl: number; w?: [number, number, number] }
+/** A thrown grenade: `p`/`v` in world metres and m/s; `t` ms since the throw; `rest` ms since it came to rest (-1 = in the air). */
+export type Nade = { p: [number, number, number]; v: [number, number, number]; t: number; rest: number; spin: number; bounced: boolean }
+/** An explosion at the world point `w`, `age` ms ago: the burst, then the scorch mark. */
+export type Blast = { w: [number, number, number]; age: number }
 export type Frame = {
   cols: number
   rows: number
@@ -26,7 +36,7 @@ export type Frame = {
   pri: Uint8Array // what is in the pixel: 0 sky, 1 ground, 2 crate, 3 target, 4 gun, 5 effect; the cell takes the higher one
   depth: Float32Array // camera depth of the nearest crate or target in the pixel; Infinity = none
   id: Int32Array // 0 = nothing hittable, 1.. = crate index + 1, TARGET_ID + n = target n
-  head: Uint8Array // 1 = the pixel is a target's head
+  bull: Uint8Array // 1 = the pixel is a target's bullseye
   gun: Uint8Array // 1 = the pixel belongs to the gun
   gz: Float32Array // the gun's z-buffer
   ch: string[] // per cell
@@ -53,7 +63,12 @@ export type Game = {
   crates: Crate[]
   targets: Target[]
   marks: Mark[]
-  tracer?: { w: [number, number, number]; ttl: number }
+  grenades: number // left to throw this round
+  nades: Nade[]
+  blasts: Blast[]
+  shake: number // ms of view shake left
+  flash: number // ms the HUD grenade count flashes (a throw with none left)
+  tracer?:{ w: [number, number, number]; ttl: number }
   feed: string[]
   cross?: { x: number; y: number } // the pointer's cell; absent while it is outside
   aim?: { x: number; y: number } // the pointer in pixels
@@ -69,7 +84,7 @@ export type Hit = {
   kind: 'none' | 'ground' | 'crate' | 'target'
   crate?: Crate
   target?: Target
-  head: boolean
+  ring: number // the ring of a target hit, 0 = the bullseye .. 4 = the outer ring; -1 = not a ring (its post, or no target)
   t: number // ray parameter (= camera depth) of the hit, or FAR_T when it hits nothing
   w: [number, number, number] // the world point
 }
@@ -86,18 +101,33 @@ const WEAPONS: Record<string, Weapon> = {
 export const ROUND_MS = 115_000 // the round clock starts at 1:55
 export const RELOAD_MS = 2000
 export const KICK_MS = 150
-export const DROP_MS = 400 // a shot target falls for this long, then goes
+export const DROP_MS = 400 // a hit target flips flat for this long, then is replaced
 export const MAX_TARGETS = 3 // always this many alive
+export const GRENADES = 2 // per round
+export const BLAST_R = 3 // m
+export const BURST_MS = 500
+export const SCORCH_MS = 1500
+const SHAKE_MS = 200
+const FLASH_MS = 400
+const FUSE_LAND = 300 // ms from coming to rest to the blast
+const FUSE_MAX = 1800 // ms from the throw
+const GRAV = 9.8
+const NADE_R = 0.12
+const NADE_FROM: [number, number, number] = [0.35, 1, 0.6] // lower right, a bit left of the gun
+const SPIN = 14 // rad/s of tumble in the air
+const SUB = 8 // ms per physics substep: a crate is never skipped over
 const EYE = 1.6
 const FAR_T = 30 // where an aim ray that hits nothing is taken to end
 const TARGET_ID = 100
 const PITCH = (4 * Math.PI) / 180 // the view looks a little downward
 const SP = Math.sin(PITCH)
 const CP = Math.cos(PITCH)
-const TARGET_H = 2.2
+const DISC_R = 0.45 // the target disc
+const DISC_HALF = 0.025 // half its thickness: 5 cm
+const DISC_Y = 1.4 // its centre's height, on a post from the ground
+const RINGS = 5
+const VIEW = 0.6 // a track stays within +/- this times its distance across: inside the view
 const HUES = 8
-const WALK_X = 0.5 // targets stay within +/- this times their distance across: inside the view
-const TURN = 4 // rad/s a walker turns to face where it goes
 const QB = 5 // bits per channel kept: same-color runs merge into one Text
 const SH = 8 - QB
 
@@ -159,7 +189,7 @@ function freshRound(rng: Rng, gun: GunMesh | null) {
   return {
     t: 0, stops, woods, fog, horizon: mix(fog, [255, 255, 255], 0.12), weapon, ammo: weapon.mag,
     reserve: weapon.reserve, reloadLeft: 0, kick: 0, cooldown: 0, crates: makeCrates(rng), targets: [] as Target[],
-    marks: [] as Mark[], tracer: undefined,
+    marks: [] as Mark[], tracer: undefined, grenades: GRENADES, nades: [] as Nade[], blasts: [] as Blast[], shake: 0, flash: 0,
   }
 }
 
@@ -200,7 +230,8 @@ const NONE = 0
 const GROUND = 1
 const CRATE = 2
 const TARGET = 3
-const H = { kind: NONE, t: Infinity, ci: -1, ti: -1, head: false, part: 0, nx: 0, ny: 1, nz: 0 } // the last trace's nearest hit
+const NADE = 4
+const H = { kind: NONE, t: Infinity, ci: -1, ti: -1, part: 0, nx: 0, ny: 1, nz: 0 } // the last trace's nearest hit
 const D = { x: 0, y: 0, z: 0, ix: 0, iy: 0, iz: 0 } // the ray being traced
 const slabs = { tn: 0, tf: 0, face: 0 } // the running entry/exit of the box being tested, and its entry face
 
@@ -230,7 +261,7 @@ function box(x0: number, x1: number, y0: number, y1: number, z0: number, z1: num
 
 /** Records the box hit just found as the nearest, with its face normal. */
 function takeBox(kind: number, ci: number, ti: number) {
-  H.kind = kind; H.t = slabs.tn; H.ci = ci; H.ti = ti; H.head = false
+  H.kind = kind; H.t = slabs.tn; H.ci = ci; H.ti = ti
   H.nx = slabs.face === 0 ? -Math.sign(D.x) : 0
   H.ny = slabs.face === 1 ? -Math.sign(D.y) : 0
   H.nz = slabs.face === 2 ? -Math.sign(D.z) : 0
@@ -243,119 +274,106 @@ function castCrates(crates: Crate[]) {
   }
 }
 
-/** The head: a sphere of 0.2 m. */
-function castHead(cx: number, cy: number, cz: number, ti: number) {
-  const ox = -cx
-  const oy = EYE - cy
-  const oz = -cz
-  const a = D.x * D.x + D.y * D.y + D.z * D.z
-  const b = ox * D.x + oy * D.y + oz * D.z
-  const disc = b * b - a * (ox * ox + oy * oy + oz * oz - 0.04)
-  if (disc < 0) return
-  const t = (-b - Math.sqrt(disc)) / a
-  if (t <= 0 || t >= H.t) return
-  H.kind = TARGET; H.t = t; H.ci = -1; H.ti = ti; H.head = true; H.part = HEAD
-  H.nx = (t * D.x - cx) / 0.2; H.ny = (EYE + t * D.y - cy) / 0.2; H.nz = (t * D.z - cz) / 0.2
+// A target's parts: 0..RINGS-1 the rings of its face from the bullseye out, then its rim and its post.
+const RIM = RINGS
+const POST = RINGS + 1
+
+function takeDisc(t: number, ti: number, part: number, nx: number, ny: number, nz: number) {
+  H.kind = TARGET; H.t = t; H.ci = -1; H.ti = ti; H.part = part; H.nx = nx; H.ny = ny; H.nz = nz
 }
 
-// A target's body: boxes x0, x1, y0, y1, z0, z1 in its own frame (origin on the ground under it, +y up, it faces +z), what each is,
-// the height of the joint it swings about (the hip or the shoulder) and the direction of its swing in the stride.
-const HEAD = 0
-const TORSO = 1
-const ARM = 2
-const LEG = 3
-const PARTS: number[][] = [
-  [-0.2, -0.06, 0, 0.8, -0.1, 0.1, LEG, 0.8, 1], [0.06, 0.2, 0, 0.8, -0.1, 0.1, LEG, 0.8, -1],
-  [-0.26, 0.26, 0.8, 1.5, -0.13, 0.13, TORSO, 0, 0],
-  [-0.47, -0.33, 0.8, 1.46, -0.09, 0.09, ARM, 1.46, -1], [0.33, 0.47, 0.8, 1.46, -0.09, 0.09, ARM, 1.46, 1],
-]
-const SWING = [0, 0, 0.45, 0.55] // radians each kind swings at most, by kind
-type Ray = { ox: number; oy: number; oz: number; dx: number; dy: number; dz: number }
-const L = { ox: 0, oy: 0, oz: 0, dx: 0, dy: 0, dz: 0, c: 1, s: 0 } // the ray in the frame of the target being tested
-const M: Ray & { c: number; s: number } = { ox: 0, oy: 0, oz: 0, dx: 0, dy: 0, dz: 0, c: 1, s: 0 } // and in the frame of a swinging limb
-
-/** The ray in the target's frame (turned by its yaw), its feet sunk by `oy`. */
-function setLocal(t: Target, oy: number) {
-  const c = Math.cos(t.yaw)
-  const s = Math.sin(t.yaw)
-  L.c = c; L.s = s
-  L.ox = -c * t.x - s * t.z; L.oz = s * t.x - c * t.z; L.oy = EYE - oy
-  L.dx = c * D.x + s * D.z; L.dz = -s * D.x + c * D.z; L.dy = D.y
-}
-
-/** The ray in the frame of a limb that swings by `a` about the x axis through height `py`. */
-function setLimb(a: number, py: number) {
-  const c = Math.cos(a)
-  const s = Math.sin(a)
-  M.c = c; M.s = s
-  M.ox = L.ox; M.oy = c * (L.oy - py) + s * L.oz; M.oz = -s * (L.oy - py) + c * L.oz
-  M.dx = L.dx; M.dy = c * L.dy + s * L.dz; M.dz = -s * L.dy + c * L.dz
-}
-
-/** Does the ray meet the box (heights relative to `py`) before the nearest hit so far? Sets slabs.tn / slabs.face. */
-function hitBox(r: Ray, p: number[], py: number): boolean {
-  slabs.tn = -Infinity
-  slabs.tf = Infinity
-  slabs.face = 0
-  slab((p[0]! - r.ox) / (r.dx || 1e-9), (p[1]! - r.ox) / (r.dx || 1e-9), 0)
-  slab((p[2]! - py - r.oy) / (r.dy || 1e-9), (p[3]! - py - r.oy) / (r.dy || 1e-9), 1)
-  slab((p[4]! - r.oz) / (r.dz || 1e-9), (p[5]! - r.oz) / (r.dz || 1e-9), 2)
-  return slabs.tn <= slabs.tf && slabs.tn > 0 && slabs.tn < H.t
-}
-
-/** Records the body box just found; its normal is turned back from the limb's frame (if `swung`) and the target's to the world. */
-function takeLocal(ti: number, part: number, swung: boolean) {
-  const r = swung ? M : L
-  H.kind = TARGET; H.t = slabs.tn; H.ci = -1; H.ti = ti; H.head = false; H.part = part
-  const n = -Math.sign(slabs.face === 0 ? r.dx : slabs.face === 1 ? r.dy : r.dz)
-  let [nx, ny, nz] = [slabs.face === 0 ? n : 0, slabs.face === 1 ? n : 0, slabs.face === 2 ? n : 0]
-  if (swung) [ny, nz] = [M.c * ny - M.s * nz, M.s * ny + M.c * nz]
-  H.nx = L.c * nx - L.s * nz; H.ny = ny; H.nz = L.s * nx + L.c * nz
-}
-
-/** The swing of a limb at this stride phase. */
-const swingOf = (p: number[], t: Target) => p[8]! * SWING[p[6]!]! * Math.sin(t.phase)
-
-/** One body box against the ray, swung about its joint if it is a limb. */
-function castPart(p: number[], t: Target, ti: number) {
-  const swung = p[8] !== 0
-  if (swung) setLimb(swingOf(p, t), p[7]!)
-  if (hitBox(swung ? M : L, p, swung ? p[7]! : 0)) takeLocal(ti, p[6]!, swung)
-}
-
-/** A humanoid of solids: a sphere head, a box torso, two arms and two legs swinging with the stride, facing its way; sunk by `oy` while it falls. */
-function castBody(t: Target, ti: number) {
-  const oy = -(1 - standing(t)) * TARGET_H
-  setLocal(t, oy)
-  for (const p of PARTS) castPart(p, t, ti)
-  castHead(t.x, oy + 1.72, t.z, ti)
+/** A target as a 3D disc (a cylinder of axis `t.n`) on a post: its two faces, then its rim, then the post. */
+function castDisc(t: Target, ti: number) {
+  const [ax, ay, az] = t.n
+  const [ox, oy, oz] = [-t.x, EYE - DISC_Y, -t.z]
+  const u0 = ox * ax + oy * ay + oz * az
+  const du = D.x * ax + D.y * ay + D.z * az
+  const [qx, qy, qz] = [ox - u0 * ax, oy - u0 * ay, oz - u0 * az] // the ray's start and direction across the axis
+  const [vx, vy, vz] = [D.x - du * ax, D.y - du * ay, D.z - du * az]
+  if (Math.abs(du) > 1e-9) {
+    for (let s = -1; s <= 1; s += 2) {
+      const tt = (s * DISC_HALF - u0) / du
+      if (tt <= 0 || tt >= H.t) continue
+      const r = Math.hypot(qx + tt * vx, qy + tt * vy, qz + tt * vz)
+      if (r <= DISC_R) takeDisc(tt, ti, Math.min(RINGS - 1, Math.floor((r / DISC_R) * RINGS)), s * ax, s * ay, s * az)
+    }
+  }
+  const a = vx * vx + vy * vy + vz * vz
+  if (a > 1e-12) {
+    const b = qx * vx + qy * vy + qz * vz
+    const disc = b * b - a * (qx * qx + qy * qy + qz * qz - DISC_R * DISC_R)
+    const tt = (-b - Math.sqrt(Math.max(0, disc))) / a
+    if (disc >= 0 && tt > 0 && tt < H.t && Math.abs(u0 + tt * du) <= DISC_HALF) {
+      takeDisc(tt, ti, RIM, (qx + tt * vx) / DISC_R, (qy + tt * vy) / DISC_R, (qz + tt * vz) / DISC_R)
+    }
+  }
+  if (box(t.x - 0.05, t.x + 0.05, 0, DISC_Y, t.z - 0.05, t.z + 0.05)) { takeBox(TARGET, -1, ti); H.part = POST }
 }
 
 function castTargets(targets: Target[]) {
   for (let i = 0; i < targets.length; i++) {
     const t = targets[i]!
-    if (Math.abs((D.x / D.z) * t.z - t.x) <= 0.7) castBody(t, i) // else the ray passes more than a body's reach off it
+    if (Math.abs((D.x / D.z) * t.z - t.x) <= 0.7) castDisc(t, i) // else the ray passes more than a disc's reach off it
   }
 }
 
-function trace(g: Game, dx: number, dy: number, dz: number) {
+// A grenade: a sphere of NADE_R with a small flat lever on top, tumbling about the x axis by `spin`.
+const LEVER = [0.015, 0.1, 0.04, 0.17] // in the grenade's own frame: half width (x), y from, half depth (z), y to
+
+/** Rotates (y, z) about x by `a`: the grenade's frame to the world (a) or back (-a). */
+const turn = (y: number, z: number, a: number): [number, number] => [y * Math.cos(a) - z * Math.sin(a), y * Math.sin(a) + z * Math.cos(a)]
+
+function castNade(n: Nade, ni: number) {
+  const [ox, oy, oz] = [-n.p[0], EYE - n.p[1], -n.p[2]]
+  const a = D.x * D.x + D.y * D.y + D.z * D.z
+  const b = ox * D.x + oy * D.y + oz * D.z
+  if (ox * ox + oy * oy + oz * oz - (b * b) / a > 0.04) return // the ray misses the grenade's bounding ball (0.2 m)
+  const disc = b * b - a * (ox * ox + oy * oy + oz * oz - NADE_R * NADE_R)
+  const tt = (-b - Math.sqrt(Math.max(0, disc))) / a
+  if (disc >= 0 && tt > 0 && tt < H.t) {
+    H.kind = NADE; H.t = tt; H.ci = ni; H.part = 0
+    H.nx = (ox + tt * D.x) / NADE_R; H.ny = (oy + tt * D.y) / NADE_R; H.nz = (oz + tt * D.z) / NADE_R
+  }
+  // the lever: the ray in the grenade's frame against a box
+  const [qy, qz] = turn(oy, oz, -n.spin)
+  const [vy, vz] = turn(D.y, D.z, -n.spin)
+  const q = [ox, qy, qz]
+  const d = [D.x, vy, vz]
+  const lo = [-LEVER[0]!, LEVER[1]!, -LEVER[2]!]
+  const hi = [LEVER[0]!, LEVER[3]!, LEVER[2]!]
+  let [tn, tf, face] = [-Infinity, Infinity, 0]
+  for (let k = 0; k < 3; k++) {
+    const e = 1 / (d[k]! || 1e-9)
+    const [s0, s1] = [(lo[k]! - q[k]!) * e, (hi[k]! - q[k]!) * e]
+    if (Math.min(s0, s1) > tn) { tn = Math.min(s0, s1); face = k }
+    tf = Math.min(tf, Math.max(s0, s1))
+  }
+  if (tn > tf || tn <= 0 || tn >= H.t) return
+  const nl = [0, 0, 0]
+  nl[face] = -Math.sign(d[face]!)
+  const [wy, wz] = turn(nl[1]!, nl[2]!, n.spin)
+  H.kind = NADE; H.t = tn; H.ci = ni; H.part = 1; H.nx = nl[0]!; H.ny = wy; H.nz = wz
+}
+
+/** `nades`: draw the grenades too; a shot or an aim ray passes through them. */
+function trace(g: Game, dx: number, dy: number, dz: number, nades = false) {
   setRay(dx, dy, dz)
-  H.kind = NONE; H.t = Infinity; H.ci = -1; H.ti = -1; H.head = false
+  H.kind = NONE; H.t = Infinity; H.ci = -1; H.ti = -1
   if (dy < 0) { H.kind = GROUND; H.t = -EYE / dy; H.nx = 0; H.ny = 1; H.nz = 0 }
   castCrates(g.crates)
   castTargets(g.targets)
+  if (nades) g.nades.forEach(castNade)
 }
-
-const inCrate = (g: Game, x: number, z: number) => g.crates.some(c => x >= c.x0 - 0.5 && x <= c.x1 + 0.5 && z >= c.z0 - 0.5 && z <= c.z1 + 0.5)
 
 /** What the ray through a pixel position meets, nearest first. */
 export function hitAt(g: Game, px: number, py: number): Hit {
   const [dx, dy, dz] = rayAt(g, px, py)
+  g.targets.forEach(orient)
   trace(g, dx, dy, dz)
   const t = H.kind === NONE ? FAR_T : Math.min(H.t, 80)
   const kinds = ['none', 'ground', 'crate', 'target'] as const
   return {
-    kind: kinds[H.kind]!, crate: g.crates[H.ci], target: g.targets[H.ti], head: H.head, t, w: [dx * t, EYE + dy * t, dz * t],
+    kind: kinds[H.kind]!, crate: g.crates[H.ci], target: g.targets[H.ti], ring: H.kind === TARGET && H.part !== POST ? Math.min(H.part, RINGS - 1) : -1, t, w: [dx * t, EYE + dy * t, dz * t],
   }
 }
 
@@ -363,74 +381,61 @@ export function hitAt(g: Game, px: number, py: number): Hit {
 
 export const alive = (t: Target) => t.dead === undefined
 
-/** How much of the target stands above the ground: 1, then it falls to 0 over DROP_MS once shot. */
+/** How much of the target is still up: 1, then it flips flat to 0 over DROP_MS once hit. */
 export function standing(t: Target): number {
   return t.dead === undefined ? 1 : clamp(1 - t.dead / DROP_MS, 0, 1)
 }
 
 const frac = (v: number) => v - Math.floor(v)
 
-/** A new walker at a random spot inside the view, not in a crate or on another target; mostly in the open, some behind a crate. */
+/** The face turned to the eye with a slight wobble (so the rim shows), and tipped back flat as the target flips. */
+function orient(t: Target) {
+  const yaw = Math.atan2(-t.x, t.z) + 0.3 * Math.sin(t.age * 0.0011 + t.px)
+  const up = 0.15 * Math.sin(t.age * 0.0013 + t.pz)
+  const p = up + (Math.PI / 2 - up) * (1 - standing(t))
+  t.n = [Math.sin(yaw) * Math.cos(p), Math.sin(p), -Math.cos(yaw) * Math.cos(p)]
+}
+
+/** Puts the target where its track has it at its age. */
+function place(t: Target) {
+  t.x = t.cx + t.ax * Math.sin(t.wx * t.age + t.px)
+  t.z = t.cz + t.az * Math.sin(t.wz * t.age + t.pz)
+}
+
+/** Is box a clear of box b ([x0, x1, z0, z1]) by `pad`? */
+const apart = (a: number[], b: number[], pad: number) => a[0]! > b[1]! + pad || a[1]! < b[0]! - pad || a[2]! > b[3]! + pad || a[3]! < b[2]! - pad
+
+/** A new target on a random track (x +/-2..6 m, z +/-1..6 m about a centre at z 10..40; periods 3..9 s) inside the view, clear of the crates and the other targets' tracks. */
 export function spawn(g: Game, rng: Rng = Math.random): void {
-  for (let i = 0; i < 12; i++) {
-    const z = 8 + frac(rng() + i * 0.618) * 37 // the i keeps a constant rng from trying one spot twelve times
-    const x = (frac(rng() + i * 0.382) * 2 - 1) * z * WALK_X
-    if (inCrate(g, x, z) || g.targets.some(o => Math.hypot(o.x - x, o.z - z) < 1.5)) continue
-    if (i < 11 && behindCrate(g, x, z) && rng() < 0.7) continue
-    g.targets.push({ id: g.nextId++, x, z, yaw: rng() * 2 * Math.PI, speed: 1 + rng() * 0.6, wx: x, wz: z, phase: rng() * 2 * Math.PI })
+  let n = 0
+  const r = () => frac(rng() + n++ * 0.618) // the n keeps a constant rng from trying one track every time
+  for (let i = 0; i < 600; i++) {
+    const k = i < 300 ? 1 : 1 - (i - 300) / 310 // shortcut: a crowded range gets a smaller track after 300 tries
+    const ax = (2 + r() * 4) * k
+    const az = (1 + r() * 5) * k
+    const cz = 10 + r() * 30
+    const cx = (r() * 2 - 1) * cz * 0.4
+    const box = [cx - ax, cx + ax, cz - az, cz + az]
+    if (Math.abs(cx) + ax + DISC_R > VIEW * box[2]!) continue
+    if (!g.crates.every(c => apart(box, [c.x0, c.x1, c.z0, c.z1], DISC_R + 0.3)) || !g.targets.every(o => apart(box, o.box, 2 * DISC_R + 0.3))) continue
+    const w = () => (2 * Math.PI) / ((3 + r() * 6) * 1000)
+    const t: Target = {
+      id: g.nextId++, x: 0, z: 0, cx, cz, ax, az, wx: w(), wz: w(), px: r() * 2 * Math.PI, pz: r() * 2 * Math.PI, age: 0, n: [0, 0, -1], box,
+    }
+    place(t)
+    orient(t)
+    g.targets.push(t)
     return
   }
 }
 
-/** Spawns until MAX_TARGETS are alive (or no spot is free right now). */
+/** Spawns until there are MAX_TARGETS (a target that was hit counts until it is gone). */
 function refill(g: Game, rng: Rng) {
-  for (let n = g.targets.filter(alive).length; n < MAX_TARGETS; n++) {
+  for (let n = g.targets.length; n < MAX_TARGETS; n++) {
     const before = g.targets.length
     spawn(g, rng)
     if (g.targets.length === before) return
   }
-}
-
-/** Is the straight walk from one point to another clear of crates (with their margin)? */
-function clearWalk(g: Game, x0: number, z0: number, x1: number, z1: number) {
-  const n = Math.ceil(Math.hypot(x1 - x0, z1 - z0) / 0.4)
-  for (let i = 1; i <= n; i++) if (inCrate(g, x0 + ((x1 - x0) * i) / n, z0 + ((z1 - z0) * i) / n)) return false
-  return true
-}
-
-/** A new waypoint within 12 m, inside the view and the range and reachable without crossing a crate; none: it waits here. */
-function wander(g: Game, t: Target, rng: Rng) {
-  for (let i = 0; i < 8; i++) {
-    const z = t.z + (frac(rng() + i * 0.618) * 2 - 1) * 12
-    const x = t.x + (frac(rng() + i * 0.382) * 2 - 1) * 12
-    if (z < 8 || z > 45 || Math.abs(x) > z * WALK_X || !clearWalk(g, t.x, t.z, x, z)) continue
-    t.wx = x; t.wz = z; t.speed = 1 + rng() * 0.6
-    return
-  }
-  t.wx = t.x; t.wz = t.z
-}
-
-const wrap = (a: number) => a - 2 * Math.PI * Math.round(a / (2 * Math.PI))
-
-/** One stride of a walker: on to the waypoint (a new one on arrival or now and then), turned to face where it goes, the legs and arms swinging. */
-function walk(g: Game, t: Target, dt: number, rng: Rng) {
-  const [dx, dz] = [t.wx - t.x, t.wz - t.z]
-  const d = Math.hypot(dx, dz)
-  if (d < 0.3 || rng() < dt / 8000) return wander(g, t, rng)
-  const turn = (TURN * dt) / 1000
-  t.yaw += clamp(wrap(Math.atan2(-dx, dz) - t.yaw), -turn, turn)
-  const go = Math.min((t.speed * dt) / 1000, d)
-  t.x += (dx / d) * go
-  t.z += (dz / d) * go
-  t.phase += (t.speed * dt) / 170 // about a step every 0.5 s at walking pace
-}
-
-function behindCrate(g: Game, x: number, z: number) {
-  setRay(x, 1 - EYE, z)
-  H.t = 1 // the point itself is at ray parameter 1
-  H.ci = -1
-  castCrates(g.crates)
-  return H.ci >= 0
 }
 
 // --- shading: each sets R, G, B (0-255)
@@ -540,17 +545,32 @@ function crateColor(g: Game, ci: number, face: number, x: number, y: number, z: 
   GL = code(nearEdge(c, face, u, v) ? (face === 1 ? '+' : '|') : f < 0.07 ? '-' : '=') // frame, seams, boards
 }
 
-const TKEY = (() => { const l = Math.hypot(-0.45, 0.55, -0.7); return [-0.45 / l, 0.55 / l, -0.7 / l] as const })() // the light on the people: from the eye's side, up and left, so the side facing us shows its shape
-const PART_RGB = [[226, 184, 150], [70, 84, 112], [58, 70, 98], [46, 50, 60]] // head, torso, arm, leg
+const TKEY = (() => { const l = Math.hypot(-0.45, 0.55, -0.7); return [-0.45 / l, 0.55 / l, -0.7 / l] as const })() // the light on the targets: from the eye's side, up and left
+const RED = [214, 40, 40]
+const WHITE = [238, 238, 238]
+const RIM_RGB = [96, 96, 104]
+const POST_RGB = [110, 80, 52]
+const FLASH = [255, 232, 96]
 
-/** Target colors: a shirt, a lighter head, red once shot; the Lambert term (against TKEY) picks the ramp character. */
+/** Target colors: the ring's red or white (rings alternate from a red bullseye), a flash once hit; the Lambert term (against TKEY) picks the ramp character. */
 function targetColor(g: Game) {
   const t = g.targets[H.ti]!
   const diffuse = Math.max(0, H.nx * TKEY[0] + H.ny * TKEY[1] + H.nz * TKEY[2])
   const l = 0.45 + 0.75 * diffuse
-  const [r, gg, b] = t.dead !== undefined ? [230, 36, 36] : PART_RGB[H.part]!
-  R = r! * l; G = gg! * l; B = b! * l
-  GL = inkCode(0.1 + 0.9 * diffuse)
+  let rgb = H.part === POST ? POST_RGB : H.part === RIM ? RIM_RGB : H.part % 2 === 0 ? RED : WHITE
+  const red = rgb === RED
+  if (t.dead !== undefined && Math.floor(t.dead / 60) % 2 === 0) rgb = mix(rgb, FLASH, 0.7)
+  R = rgb[0]! * l; G = rgb[1]! * l; B = rgb[2]! * l
+  GL = inkCode((0.1 + 0.9 * diffuse) * (red ? 0.55 : 1))
+}
+
+/** A grenade: olive under the sun (Lambert), its lever bare metal. */
+function nadeColor() {
+  const diffuse = Math.max(0, H.nx * SUN.x + H.ny * SUN.y + H.nz * SUN.z)
+  const l = 0.4 + 0.8 * diffuse
+  const rgb = H.part === 1 ? [168, 168, 156] : [78, 104, 36]
+  R = rgb[0]! * l; G = rgb[1]! * l; B = rgb[2]! * l
+  GL = inkCode(0.15 + 0.85 * diffuse)
 }
 
 /** The color of the last trace's hit (or the sky), fogged by distance. */
@@ -559,6 +579,7 @@ function shade(g: Game, dx: number, dy: number, dz: number) {
   const t = H.t
   if (H.kind === GROUND) groundColor(g, t * dx, t * dz, t)
   else if (H.kind === CRATE) crateColor(g, H.ci, H.nx ? 0 : H.ny ? 1 : 2, t * dx, EYE + t * dy, t * dz)
+  else if (H.kind === NADE) nadeColor()
   else targetColor(g)
   const k = 1 - Math.exp(-t * 0.02)
   R += (g.fog[0]! - R) * k; G += (g.fog[1]! - G) * k; B += (g.fog[2]! - B) * k
@@ -567,7 +588,7 @@ function shade(g: Game, dx: number, dy: number, dz: number) {
 // --- render
 
 const GAIN = 1.35 // a character carries less ink than a block: brighten the color
-const PRI = [0, 1, 2, 3] // by hit kind: none, ground, crate, target
+const PRI = [0, 1, 2, 3, 3] // by hit kind: none, ground, crate, target, grenade
 
 function frameFor(g: Game): Frame {
   let f = g.frame
@@ -576,7 +597,7 @@ function frameFor(g: Game): Frame {
     const p = n * 2
     f = g.frame = {
       cols: g.cols, rows: g.rows, w: g.cols, h: g.rows * 2, pix: new Int32Array(p), gl: new Uint8Array(p), pri: new Uint8Array(p),
-      depth: new Float32Array(p), id: new Int32Array(p), head: new Uint8Array(p), gun: new Uint8Array(p), gz: new Float32Array(p),
+      depth: new Float32Array(p), id: new Int32Array(p), bull: new Uint8Array(p), gun: new Uint8Array(p), gz: new Float32Array(p),
       ch: new Array<string>(n).fill(' '), col: new Array<string>(n).fill(''),
     }
   }
@@ -593,22 +614,25 @@ function pixelOut(g: Game, F: Frame, i: number, dx: number, dy: number, dz: numb
   F.depth[i] = solid ? H.t : Infinity
   const target = H.kind === TARGET ? g.targets[H.ti]! : undefined
   F.id[i] = H.kind === CRATE ? H.ci + 1 : target && alive(target) ? TARGET_ID + target.id : 0
-  F.head[i] = target && H.head ? 1 : 0
+  F.bull[i] = target && H.part === 0 ? 1 : 0
 }
 
 /** The world as pixels with a depth-buffer and an id-buffer; no gun, marks or HUD. Clears the gun's buffers. */
 export function renderWorld(g: Game): Frame {
   const F = frameFor(g)
   const k = camera(g)
+  const s = g.shake / SHAKE_MS // a blast shakes the view: the picture jitters by up to 2 px, fading out
+  const [sx, sy] = [2 * s * Math.sin(g.t * 0.11), 2 * s * Math.cos(g.t * 0.13)]
+  g.targets.forEach(orient)
   F.gun.fill(0)
   F.gz.fill(Infinity)
   for (let py = 0; py < F.h; py++) {
-    const v = -(py + 0.5 - k.cy) / k.f
+    const v = -(py + 0.5 - k.cy - sy) / k.f
     const dy = v * CP - SP
     const dz = v * SP + CP
     for (let px = 0; px < F.w; px++) {
-      const dx = (px + 0.5 - k.cx) / k.f
-      trace(g, dx, dy, dz)
+      const dx = (px + 0.5 - k.cx - sx) / k.f
+      trace(g, dx, dy, dz, true)
       pixelOut(g, F, py * F.w + px, dx, dy, dz)
     }
   }
@@ -659,9 +683,90 @@ function tickFx(g: Game, dt: number) {
   if (g.tracer && (g.tracer.ttl -= dt) <= 0) g.tracer = undefined
   g.kick = Math.max(0, g.kick - dt)
   g.cooldown = Math.max(0, g.cooldown - dt)
+  g.shake = Math.max(0, g.shake - dt)
+  g.flash = Math.max(0, g.flash - dt)
+  for (const b of g.blasts) b.age += dt
+  g.blasts = g.blasts.filter(b => b.age < SCORCH_MS)
 }
 
-/** Moves the round on by `dt` ms: timers, the walkers (and a new one for each shot), the reload, held-down automatic fire. True if that fire killed. */
+/**
+ * Throws a grenade from the lower right at the aim point: the launch velocity is solved for a fixed flight time (0.6 s up to 1.2 s
+ * at 30 m) under gravity, so it arrives there. False, and the HUD count flashes, when none are left.
+ */
+export function throwNade(g: Game): boolean {
+  if (g.grenades <= 0) {
+    g.flash = FLASH_MS
+    return false
+  }
+  const k = camera(g)
+  const a = g.aim ?? { x: k.cx, y: k.cy }
+  const w = hitAt(g, a.x, a.y).w
+  const to = [w[0], Math.max(w[1], NADE_R), w[2]]
+  const T = clamp(0.6 + 0.02 * Math.hypot(to[0]! - NADE_FROM[0], to[2]! - NADE_FROM[2]), 0.6, 1.2)
+  const v: Nade['v'] = [(to[0]! - NADE_FROM[0]) / T, (to[1]! - NADE_FROM[1]) / T + 0.5 * GRAV * T, (to[2]! - NADE_FROM[2]) / T]
+  g.grenades -= 1
+  g.nades.push({ p: [...NADE_FROM], v, t: 0, rest: -1, spin: 0, bounced: false })
+  return true
+}
+
+/** One substep of a grenade in the air: gravity, then a crate (the first bounces it, slow; a top lands it) or the ground (rest). */
+function flyNade(g: Game, n: Nade, h: number) {
+  n.v[1] -= GRAV * h
+  n.spin += SPIN * h
+  const [px, py] = [n.p[0], n.p[1]]
+  const [x, y, z] = [px + n.v[0] * h, py + n.v[1] * h, n.p[2] + n.v[2] * h]
+  const c = g.crates.find(o => x > o.x0 - NADE_R && x < o.x1 + NADE_R && z > o.z0 - NADE_R && z < o.z1 + NADE_R && y < o.h + NADE_R)
+  let top = 0
+  if (c) {
+    if (py >= c.h + NADE_R) top = c.h + NADE_R // came down onto the top
+    else {
+      const sideX = px <= c.x0 - NADE_R || px >= c.x1 + NADE_R // else it met a z face
+      const [sx, sz] = sideX ? [-1, 1] : [1, -1] // the first hit keeps a quarter of the speed, mirrored; a later one just drops
+      n.v = n.bounced ? [0, n.v[1], 0] : [n.v[0] * 0.25 * sx!, n.v[1] * 0.25, n.v[2] * 0.25 * sz!]
+      n.bounced = true
+      n.p[1] = y
+      return
+    }
+  }
+  n.p = [x, y, z]
+  const floor = top || NADE_R
+  if (y <= floor) {
+    n.p[1] = floor
+    n.v = [0, 0, 0]
+    n.rest = 0
+  }
+}
+
+/** Blows the grenade up: the burst and scorch, the shake, and every live target within BLAST_R (on the ground) a kill. True if any. */
+function explode(g: Game, n: Nade): boolean {
+  g.blasts.push({ w: [n.p[0], n.p[1], n.p[2]], age: 0 })
+  if (!g.still) g.shake = SHAKE_MS
+  let killed = false
+  for (const t of g.targets) {
+    if (!alive(t) || Math.hypot(t.x - n.p[0], t.z - n.p[2]) > BLAST_R) continue
+    kill(g, t, false, 'Grenade')
+    killed = true
+  }
+  return killed
+}
+
+/** Flies, rests and fuses the grenades; true if a blast killed. */
+function stepNades(g: Game, dt: number): boolean {
+  let killed = false
+  for (const n of g.nades) {
+    n.t += dt
+    if (n.rest >= 0) n.rest += dt
+    for (let left = dt; left > 0 && n.rest < 0; left -= SUB) flyNade(g, n, Math.min(left, SUB) / 1000)
+    if (n.rest >= FUSE_LAND || n.t >= FUSE_MAX) {
+      n.rest = Infinity // spent
+      killed = explode(g, n) || killed
+    }
+  }
+  g.nades = g.nades.filter(n => n.rest !== Infinity)
+  return killed
+}
+
+/** Moves the round on by `dt` ms: timers, the targets (and a new one once a hit one is gone), the grenades, the reload, held-down automatic fire. True if that fire or a blast killed. */
 export function step(g: Game, dt: number, rng: Rng = Math.random, still = false): boolean {
   g.t += dt
   g.still = still
@@ -671,34 +776,36 @@ export function step(g: Game, dt: number, rng: Rng = Math.random, still = false)
     return false
   }
   ageTargets(g, dt)
-  if (!still) for (const t of g.targets) if (alive(t)) walk(g, t, dt, rng)
+  if (!still) for (const t of g.targets) if (alive(t)) { t.age += dt; place(t) }
+  const blown = stepNades(g, dt)
   refill(g, rng)
   tickFx(g, dt)
   if (g.reloadLeft > 0 && (g.reloadLeft -= dt) <= 0) {
     g.reloadLeft = 0
     finishReload(g)
   }
-  return g.held && g.weapon.auto && fire(g) === 'hit'
+  return (g.held && g.weapon.auto && fire(g) === 'hit') || blown
 }
 
-function kill(g: Game, t: Target, hs: boolean) {
+/** A kill: it flips, pays the distance bounty (+100 for a bullseye) and shows in the feed as by `by`. Not a hit: ACC counts shots only. */
+function kill(g: Game, t: Target, bull: boolean, by = g.weapon.name) {
   t.dead = 0
-  g.hits += 1
   g.kills += 1
-  const pay = bounty(t.z) + (hs ? 100 : 0)
+  const pay = bounty(t.z) + (bull ? 100 : 0)
   g.money += pay
-  if (hs) g.hs += 1
-  g.feed = [...g.feed, `you [${g.weapon.name}] > target${hs ? ' HS' : ''} +$${pay}`].slice(-3)
+  if (bull) g.hs += 1 // `hs` now counts bullseyes
+  g.feed = [...g.feed, `you [${by}] > target${bull ? ' BULL' : ''} +$${pay}`].slice(-3)
 }
 
-/** What a shot at `h` leaves: a kill and its marker, dust on a crate or the ground, nothing in the sky. True if it killed. */
+/** What a shot at `h` leaves: a hit and its marker, dust on a crate, the ground or a post, nothing in the sky. True if it hit a ring. */
 function land(g: Game, h: Hit, aim: { x: number; y: number }): boolean {
-  if (h.kind === 'target' && h.target !== undefined && alive(h.target)) {
-    kill(g, h.target, h.head)
+  if (h.kind === 'target' && h.target !== undefined && h.ring >= 0 && alive(h.target)) {
+    g.hits += 1
+    kill(g, h.target, h.ring === 0)
     g.marks.push({ kind: 'hit', x: aim.x, y: aim.y, ttl: 200 })
     return true
   }
-  if (h.kind === 'crate' || h.kind === 'ground') g.marks.push({ kind: 'dust', x: 0, y: 0, ttl: 500, w: h.w })
+  if (h.kind === 'crate' || h.kind === 'ground' || (h.kind === 'target' && h.ring < 0)) g.marks.push({ kind: 'dust', x: 0, y: 0, ttl: 500, w: h.w })
   return false
 }
 

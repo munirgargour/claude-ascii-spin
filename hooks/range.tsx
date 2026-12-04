@@ -1,9 +1,10 @@
 import type { ClientKeyEvent, ClientModule, ClientPointerEvent, JsonValue } from 'claude-code'
 
 import {
-  camera, compose, fire, hitAt, inkCode, KICK_MS, killPayload, newGame, pack, project, renderWorld, ROUND_MS, seeded, setAim, startReload, step,
+  BLAST_R, BURST_MS, camera, compose, fire, hitAt, inkCode, KICK_MS, killPayload, newGame, pack, project, renderWorld, ROUND_MS, SCORCH_MS, seeded, setAim,
+  startReload, step, throwNade,
 } from './fps'
-import type { Frame, Game, GunMesh } from './fps'
+import type { Blast, Frame, Game, GunMesh } from './fps'
 import { gradientColor } from './palettes'
 
 // `/spin game`: a fixed-camera firing range in a pane. The 3D world is in fps.ts; this file is the surface
@@ -300,6 +301,48 @@ function drawMarks(g: Game, F: Frame) {
   }
 }
 
+const BURST = [
+  ['@', [255, 255, 255]], ['#', [255, 232, 90]], ['*', [255, 150, 40]], ['+', [230, 50, 30]], ['.', [200, 40, 20]],
+] as const // from the core out: white, yellow, orange, red
+
+const SCORCH_R = 1.2 // m
+
+/** The scorch on the ground under a blast, over the ground pixels only, dimming over SCORCH_MS. */
+function drawScorch(g: Game, F: Frame, b: Blast) {
+  const [mid, near, far] = [project(g, b.w[0], 0, b.w[2]), project(g, b.w[0], 0, b.w[2] - 1), project(g, b.w[0], 0, b.w[2] + 1)]
+  if (!mid || !near || !far) return
+  const [rx, ry] = [SCORCH_R * mid.scale, SCORCH_R * Math.abs(near.y - far.y) * 0.5]
+  const dim = 1 - b.age / SCORCH_MS
+  for (let y = Math.max(0, Math.floor(mid.y - ry)); y <= Math.min(F.h - 1, mid.y + ry); y++) {
+    for (let x = Math.max(0, Math.floor(mid.x - rx)); x <= Math.min(F.w - 1, mid.x + rx); x++) {
+      if (F.pri[y * F.w + x] === 1 && ((x - mid.x) / rx) ** 2 + ((y - mid.y) / ry) ** 2 <= 1) plot(F, x, y, pack(70 * dim, 52 * dim, 40 * dim), ':')
+    }
+  }
+}
+
+/** The burst: BLAST_R metres of BURST rings that expand, hollow out from the middle and dim over BURST_MS. A crate in front hides it. */
+function drawBurst(g: Game, F: Frame, b: Blast) {
+  const p = project(g, ...b.w)
+  const u = b.age / BURST_MS
+  if (!p) return
+  const r = BLAST_R * p.scale * (0.3 + 0.7 * Math.sqrt(u))
+  for (let y = Math.max(0, Math.floor(p.y - r)); y <= Math.min(F.h - 1, p.y + r); y++) {
+    for (let x = Math.max(0, Math.floor(p.x - r)); x <= Math.min(F.w - 1, p.x + r); x++) {
+      const d = Math.hypot(x + 0.5 - p.x, y + 0.5 - p.y) / r
+      if (d > 1 || d < 0.6 * u || F.depth[y * F.w + x]! < p.z - 1) continue
+      const [c, rgb] = BURST[Math.min(4, Math.floor(d * 5))]!
+      plot(F, x, y, pack(rgb[0] * (1 - u), rgb[1] * (1 - u), rgb[2] * (1 - u)), c)
+    }
+  }
+}
+
+function drawBlasts(g: Game, F: Frame) {
+  for (const b of g.blasts) {
+    if (b.age < SCORCH_MS) drawScorch(g, F, b)
+    if (b.age < BURST_MS) drawBurst(g, F, b)
+  }
+}
+
 /** The tracer from the muzzle tip to the hit, and the flash at the tip for the first part of the kick. */
 function drawShot(g: Game, F: Frame) {
   const tip = muzzleTip(g)
@@ -342,13 +385,15 @@ function drawHud(g: Game, F: Frame, col: Record<HudId, string>) {
   const clock = `${Math.floor(left / 60000)}:${String(Math.floor((left % 60000) / 1000)).padStart(2, '0')}`
   const gun = g.reloadLeft > 0 ? 'RELOADING' : `${g.ammo} / ${g.reserve}`
   const acc = g.shots === 0 ? 0 : Math.round((g.hits / g.shots) * 100)
-  const stats = `K ${g.kills}  HS ${g.hs}  ACC ${acc}%`
+  const stats = `K ${g.kills}  BULL ${g.hs}  ACC ${acc}%`
   const weapon = `${g.weapon.name}  ${gun}`
+  const nades = `G ${g.grenades}`
   put(F, Math.floor((g.cols - clock.length) / 2), 0, clock, col.timer, true)
   g.feed.forEach((line, i) => put(F, g.cols - line.length, i, line, col.feed, true))
   put(F, 0, last, '+ 100', col.health, true)
   put(F, 7, last, `$ ${g.money}`, col.money, true)
   put(F, g.cols - weapon.length, last, weapon, col.weapon, true)
+  put(F, g.cols - weapon.length - nades.length - 2, last, nades, g.flash > 0 && Math.floor(g.flash / 100) % 2 === 0 ? '#ff4040' : col.weapon, true) // flashes red when a throw finds none
   put(F, Math.floor((g.cols - stats.length) / 2), last, stats, col.stats, true)
 }
 
@@ -367,6 +412,7 @@ function paint(g: Game): Frame {
   const F = renderWorld(g)
   drawGun(g, F)
   drawMarks(g, F)
+  drawBlasts(g, F)
   drawShot(g, F)
   return F
 }
@@ -451,6 +497,13 @@ export function onPointer(g: Game, e: ClientPointerEvent, post: (data: JsonValue
   }
 }
 
+/** r reloads; g (or G) throws a grenade at the pointer. */
+export function onKey(g: Game, e: ClientKeyEvent) {
+  const k = e.key.toLowerCase()
+  if (k === 'r') startReload(g)
+  else if (k === 'g') throwNade(g)
+}
+
 const Range: ClientModule<JsonValue, number> = (props, surface) => {
   const p = (typeof props === 'object' && props && !Array.isArray(props) ? props : {}) as { seed?: JsonValue; gun?: JsonValue }
   const rng = typeof p.seed === 'number' ? seeded(p.seed) : Math.random
@@ -465,7 +518,7 @@ const Range: ClientModule<JsonValue, number> = (props, surface) => {
       redraw()
     })
     surface.onPointer(e => { onPointer(game, e, data => surface.post(data)); redraw() })
-    surface.onKey((e: ClientKeyEvent) => { if (e.key === 'r') startReload(game); redraw() })
+    surface.onKey((e: ClientKeyEvent) => { onKey(game, e); redraw() })
   }
   if (surface.columns > 0) { g.cols = surface.columns; g.rows = surface.rows }
   g.still = surface.isMotionReduced

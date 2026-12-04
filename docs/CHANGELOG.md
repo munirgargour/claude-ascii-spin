@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 - 2026-12-04
+
+- Changed: the people are replaced by classic round bullseye targets: 3D discs with 5 alternating red and white rings on a thin post, shaded in ASCII. Exactly 3 move at all times, each on its own side-to-side and back-and-forth track, clear of crates and each other. The red center counts as BULL (+$100; the HUD stat is now BULL). A hit target flips down and is replaced within 0.5 s.
+- Added: grenades. Press G (after a first click gives the range the keys) to throw one in an arc to the spot under the cursor. It bounces off crates, explodes 0.3 s after landing (or 1.8 s after the throw) in an ASCII burst with a scorch mark and a slight view shake, and hits every target within 3 m. 2 per round, shown as `G n` by the ammo.
+- Verified: `claude plugin test .` 72 pass, 0 fail (`.atlas/evidence/2026-12-04_bullseye-grenades_tests.txt`); validate passed; tsc clean; `fallow audit` warn only. Not yet seen in a live session.
+
 ## 0.5.0 - 2026-12-04
 
 - Changed: the range is drawn entirely in ASCII: one character and one color per cell, shaded by a brightness ramp with texture glyphs for crates, ground and sky (no half-block pixels, no backgroundColor).
