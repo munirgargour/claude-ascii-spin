@@ -1,0 +1,4 @@
+{
+  "entry": ["hooks/register.tsx", "tests/**/*.test.tsx"],
+  "dynamicallyLoaded": ["hooks/range.tsx"]
+}

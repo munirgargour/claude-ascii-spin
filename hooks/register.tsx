@@ -7,8 +7,10 @@ import type { Group, ShapeName } from './shapes'
 
 // Empty frame = band hidden.
 const frame = atom({ plugin: 'ascii-spin', key: 'frame' } as const, [])
+// True while a main-agent turn runs (or the game preview shows); the game band draws only then.
+const playing = atom({ plugin: 'ascii-spin', key: 'playing' } as const, false)
 
-const STORE_KEY = 'shape' // a ShapeName, 'random' or 'off'
+const STORE_KEY = 'shape' // a ShapeName, 'random', 'game' or 'off'
 const EVERY_KEY = 'every' // seconds between shapes in random mode
 const GROUP_KEY = 'group' // which shapes random mode picks from: 'all', 'base' or 'guns'
 const UNDERLAY_KEY = 'underlay' // 'on' draws behind the fullscreen window instead of in the band
@@ -21,7 +23,7 @@ const CHUNK = 4 * 1024 * 1024 // the most one $.fs.read returns
 // Module state: a reload starts it over, and session.start clears the frame.
 let tick: Timer | undefined
 let preview: Timer | undefined
-type Choice = ShapeName | 'random' | 'off'
+type Choice = ShapeName | 'random' | 'game' | 'off'
 let shape: Choice = 'donut'
 let every = DEFAULT_EVERY
 let group: Group | 'all' = 'all'
@@ -33,9 +35,11 @@ let palette = randomPalette()
 let fit = ROWS // rows the shape is drawn at, learned at each draw
 let fitCols = COLS // columns the band can hold, learned at each draw
 let room: { rows: number; cols: number } | undefined // the band's space, from the last draw
+let bandRows = 0 // lines the plugins' band rows take, from AbovePromptList
 
 function start($: Engine) {
   if (tick || shape === 'off') return
+  if (shape === 'game') return // the range runs its own timers
   const isRandom = shape === 'random'
   const pool = group === 'all' ? SHAPES : GROUPS[group]
   let name = shape === 'random' ? randomShape(undefined, pool) : shape
@@ -61,7 +65,8 @@ async function loadGuns($: Engine) {
       const bytes = new Uint8Array(f.size)
       for (let o = 0; o < f.size; o += CHUNK) {
         const { base64 } = await $.fs.read(`${dir}/${f.name}`, { as: 'bytes', offset: o, length: CHUNK })
-        bytes.set(Uint8Array.fromBase64(base64), o)
+        // the runtime has Uint8Array.fromBase64 but the es2023 lib does not declare it
+        bytes.set((Uint8Array as unknown as { fromBase64(s: string): Uint8Array }).fromBase64(base64), o)
       }
       // the file name, lower case, with anything a /spin argument cannot hold turned into dashes
       addGun(f.name.replace(/\.glb$/i, '').toLowerCase().replace(/[^a-z0-9_]+/g, '-'), bytes)
@@ -92,7 +97,7 @@ const randomText = () => `random${group === 'all' ? '' : ` ${group}`}`
 // Which limit sets the size: this mod's cap, the band's height, or the terminal's width.
 function sizeNote(): string {
   if (!room) return ''
-  if (underlay) return ` Size: ${fit} rows x ${fitCols} cols (underlay: the whole window).`
+  if (underlay) return ` Size: underlay: ${fit} rows x ${fitCols} cols; band ${bandRows} rows.`
   const by = fit === ROWS ? 'the mod cap' : 'the band height'
   return ` Size: ${fit} rows x ${fitCols} cols (cap ${ROWS} rows; band has ${room.rows} rows x ${room.cols} cols; height limited by ${by}).`
 }
@@ -101,7 +106,15 @@ async function stop($: Engine) {
   preview?.cancel()
   tick?.cancel()
   tick = undefined
+  await update($, playing, () => false)
   await update($, frame, () => [])
+}
+
+// Lines one band row draws: a column Box's children, at least 1 each.
+function bandLines(tree: object): number {
+  const { props, children } = tree as { props?: Record<string, unknown>; children?: unknown }
+  const kids = Array.isArray(children) ? children.length : 1
+  return props?.flexDirection === 'column' ? Math.max(1, kids) : 1
 }
 
 function paint({ Box, Text }: ReturnType<Engine['ui']['resolve']>, rows: string[]) {
@@ -131,14 +144,18 @@ async function setUnderlay($: Engine, on: boolean, isFullscreen: boolean) {
 async function showPreview($: Engine) {
   await stop($)
   start($)
+  if (shape === 'game') await update($, playing, () => true)
   preview = $.clock.after(PREVIEW_MS, () => void stop($))
 }
+
+const MIN_GAME_ROWS = 8
+const MAX_GAME_ROWS = 20
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await loadGuns($) // before the saved shape is checked, since it may be a gun
     const saved = await $.store.get(STORE_KEY)
-    if (saved === 'off' || saved === 'random' || SHAPES.includes(saved as ShapeName)) shape = saved as Choice
+    if (saved === 'off' || saved === 'random' || saved === 'game' || SHAPES.includes(saved as ShapeName)) shape = saved as Choice
     const savedEvery = Number(await $.store.get(EVERY_KEY))
     if (savedEvery >= 1 && savedEvery <= MAX_EVERY) every = savedEvery
     underlay = (await $.store.get(UNDERLAY_KEY)) === 'on'
@@ -147,7 +164,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'spin',
       description: 'Pick the rotating shape shown while Claude works',
-      argumentHint: `<shape> | random [base|guns] [seconds] | underlay on|off | off`,
+      argumentHint: `<shape> | random [base|guns] [seconds] | game | underlay on|off | off`,
     })
     await stop($) // a reload mid-turn would otherwise leave a frozen frame
     return next(e)
@@ -156,7 +173,7 @@ export const register: Register = on => {
   on('command.run', { command: 'spin' }, async ($, e) => {
     const [arg = '', secs, ...extra] = e.args.trim().toLowerCase().split(/\s+/)
     const current = shape === 'random' ? `${randomText()}, a new shape every ${every}s` : shape
-    const usage = 'Usage: /spin <shape>, /spin random [base|guns] [seconds], /spin underlay on|off, or /spin off.'
+    const usage = 'Usage: /spin <shape>, /spin random [base|guns] [seconds], /spin game, /spin underlay on|off, or /spin off.'
     const shapes = `Base: ${GROUPS.base.join(', ')}. Guns: ${GROUPS.guns.join(', ') || 'none (add .glb files to models/guns)'}.`
     if (arg === '') {
       return { text: `Current: ${current}. ${shapes} ${usage}${sizeNote()}` }
@@ -166,7 +183,7 @@ export const register: Register = on => {
     if (arg === 'random') {
       const refused = await setRandom($, [secs, ...extra])
       if (refused) return { text: refused }
-    } else if (secs !== undefined || (arg !== 'off' && !SHAPES.includes(arg))) {
+    } else if (secs !== undefined || (arg !== 'off' && arg !== 'game' && !SHAPES.includes(arg))) {
       return { text: `Unknown choice "${e.args.trim()}". ${shapes} ${usage}` }
     }
     shape = arg as Choice
@@ -176,14 +193,16 @@ export const register: Register = on => {
       return { text: 'Spinner off.' }
     }
     await showPreview($)
+    if (shape === 'game') return { text: 'Spinner set to game: a firing range in the band while Claude works. Click to shoot, r reloads.' }
     const set = shape === 'random' ? `${randomText()}: a new shape every ${every}s while Claude works` : shape
     return { text: `Spinner set to ${set}.${sizeNote()}` }
   })
 
-  on('turn.start', ($, e, next) => {
+  on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
       preview?.cancel()
       start($)
+      await update($, playing, () => true)
     }
     return next(e)
   })
@@ -194,6 +213,13 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (shape === 'game') {
+      // the range is a Client that the surface module in range.tsx draws; the underlay hears no pointer, so it always draws here
+      if (!(await read($, playing)) || e.props.hasSurvey || e.props.maxRows < MIN_GAME_ROWS) return next(e)
+      if (e.surface !== 'terminal') return next(e) // Client is terminal-only
+      const { Client } = $.ui.resolve(e)
+      return <Client key="range" module="./range.tsx" width="100%" height={Math.min(e.props.maxRows, MAX_GAME_ROWS)} props={{}} />
+    }
     if (underlay && e.viewport?.isFullscreen) return next(e) // the Underlay hook draws it instead
     fit = Math.min(ROWS, e.props.maxRows)
     fitCols = Math.max(1, e.props.bodyColumns - 1) // full width; each shape scales to whichever limit it meets first
@@ -206,11 +232,28 @@ export const register: Register = on => {
     // takes the whole band while spinning; other mods' bands (atlas, ponytail) come back when it stops
     return paint($.ui.resolve(e), rows)
   })
+  // observe only: how many lines the band rows draw, for the underlay's free area
+  on('ui.render', { component: 'AbovePromptList' }, ($, e, next) => {
+    bandRows = e.props.rows.reduce((n, r) => n + bandLines(r.tree), 0)
+    return next(e)
+  })
+  // the range posts its score after each kill
+  on('ui.message', ($, e, next) => {
+    const d = e.data as Record<string, unknown> | null
+    const keys = ['kills', 'hs', 'shots', 'hits', 'money'] as const
+    if (d && typeof d === 'object' && keys.every(k => Number.isFinite(d[k]))) {
+      const { kills, hs, shots, hits, money } = d as Record<(typeof keys)[number], number>
+      const acc = shots > 0 ? Math.round((hits / shots) * 100) : 0
+      $.ui.status(`K ${kills}  HS ${hs}  ACC ${acc}%  $${money}`)
+    }
+    return next(e)
+  })
   // fullscreen only: a layer behind the whole window; text and borders always win over it
   on('ui.render', { component: 'Underlay' }, async ($, e, next) => {
-    if (!underlay) return next(e)
-    fit = e.props.rows
+    if (!underlay || shape === 'game') return next(e)
+    fit = e.props.rows - bandRows
     fitCols = Math.max(1, e.props.columns - 1)
+    if (fit < MIN_ROWS) return next(e)
     const rows = await read($, frame)
     if (rows.length === 0) return next(e)
     return paint($.ui.resolve(e), rows)

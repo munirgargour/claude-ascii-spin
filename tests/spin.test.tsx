@@ -1,4 +1,6 @@
+import type { RenderElement } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
 
 import { gradientColor, PALETTES, randomPalette } from '../hooks/palettes'
 import {
@@ -136,7 +138,7 @@ test('randomShape never repeats the shape it is told to avoid', async () => {
   }
 })
 
-test('/spin underlay on draws the shape over the whole fullscreen window and frees the band', async ($, on) => {
+test('/spin underlay on draws the shape in the free area of the fullscreen window and frees the band', async ($, on) => {
   const clock = mock.clock(on)
   mock.store(on)
   on('command.register', () => ({ value: { command: 'spin' } }))
@@ -171,9 +173,53 @@ test('/spin underlay on draws the shape over the whole fullscreen window and fre
   const under = $.ui.mount({
     plugin: 'ascii-spin', component: 'Underlay', surface: 'terminal', props: { ...props, columns: 120, rows: 40 },
   })
-  expect(await shown(await under)).toBe(40) // the whole window
+  expect(await shown(await under)).toBeGreaterThanOrEqual(39) // the whole 40-row window with no band rows; a blank bottom row can drop one
   expect(await shown(await band(false))).toBe(20) // the main screen has no underlay, so the band keeps the shape
   await run('off') // stops the preview's timer before the test ends
+})
+
+// The underlay's size: the window less the band rows.
+async function underlayShape($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], bodyColumns: number, bandTrees: RenderElement[]) {
+  const clock = mock.clock(on)
+  mock.store(on)
+  on('command.register', () => ({ value: { command: 'spin' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const run = (args: string) =>
+    $.command.run({ command: 'spin', args, presentation: { isFullscreen: true, columns: 120 } } as Parameters<typeof $.command.run>[0])
+  await run('underlay on')
+  const props = { isWorking: true, view: {} }
+  const bandProps = { ...props, hasSurvey: false, isCollapsed: false, maxRows: 20, bodyColumns, scroll: { offset: 0, bodyRows: 20 } }
+  const band = await $.ui.mount({
+    plugin: 'ascii-spin', component: 'AbovePrompt', surface: 'terminal', viewport: { columns: 120, rows: 40, isFullscreen: true },
+    props: bandProps,
+  })
+  const list = await $.ui.mount({
+    plugin: 'ascii-spin', component: 'AbovePromptList', surface: 'terminal',
+    props: { ...bandProps, rows: bandTrees.map((tree, i) => ({ plugin: `p${i}`, tree })) },
+  })
+  const under = await $.ui.mount({ plugin: 'ascii-spin', component: 'Underlay', surface: 'terminal', props: { ...props, columns: 120, rows: 40 } })
+  await clock.advance(250)
+  const texts = (await under.findAll({ type: 'Text' })).map(t => t.text ?? '')
+  await band.unmount()
+  await list.unmount()
+  await under.unmount()
+  await run('off')
+  return { height: texts.length, width: Math.max(0, ...texts.map(t => t.length)) }
+}
+
+const column = (n: number): RenderElement => ({ type: 'Box', props: { flexDirection: 'column' }, children: Array.from({ length: n }, () => ({ type: 'Text', children: ['x'] })) })
+
+test('underlay with no band rows fills the width and the whole height', async ($, on) => {
+  const { height, width } = await underlayShape($, on, 115, [])
+  expect(height).toBe(40)
+  expect(width).toBeLessThanOrEqual(119)
+  expect(width).toBeGreaterThan(100)
+})
+
+test('underlay height shrinks by the lines the band rows take', async ($, on) => {
+  const { height } = await underlayShape($, on, 115, [column(1), column(3)])
+  expect(height).toBe(40 - 4) // 40 with no band rows, as the first test shows
 })
 
 // A tetrahedron as a .glb: its mesh node is scaled (2x by default) inside a parent moved +5 on x.
@@ -235,7 +281,8 @@ test('/spin random base|guns [seconds] picks from that group; guns load from mod
   }))
   on('fs.read', (_, e) => {
     const from = e.offset ?? 0
-    return { value: { base64: glb.subarray(from, from + (e.length ?? glb.length)).toBase64() } }
+    // the runtime has toBase64 but the es2023 lib does not declare it
+    return { value: { base64: (glb.subarray(from, from + (e.length ?? glb.length)) as unknown as { toBase64(): string }).toBase64() } }
   })
   mock.clock(on)
   on('command.register', () => ({ value: { command: 'spin' } }))
@@ -276,4 +323,43 @@ test('guns spin only about Y; a short one is posed and tiled like the handgun, a
   const once = (g: string) => renderTiled(g, 0.3, 0, 20, 207).join('\n') === renderFrame(g, 0.3, 0, 20, 207).join('\n')
   expect(once('long-gun')).toBe(true)
   expect(once('short-gun')).toBe(false)
+})
+
+test('/spin game is stored, and the band draws the range only while playing', async ($, on) => {
+  const stored: Record<string, unknown> = {}
+  on('store.set', (_, e) => {
+    stored[e.key] = e.value
+    return { value: undefined }
+  })
+  on('store.get', () => ({ value: undefined }))
+  mock.clock(on)
+  on('command.register', () => ({ value: { command: 'spin' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine</Text>
+  })
+  on('turn.start', () => ({ turnId: 't' }))
+  on('turn.complete', () => ({ text: '' }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const run = (args: string) => $.command.run({ command: 'spin', args } as Parameters<typeof $.command.run>[0])
+  expect((await run('game')).text).toContain('Spinner set to game')
+  expect(stored.shape).toBe('game')
+
+  const drawn = async (maxRows: number) => {
+    const ui = await $.ui.mount({
+      plugin: 'ascii-spin', component: 'AbovePrompt', surface: 'terminal',
+      props: { isWorking: true, view: {}, hasSurvey: false, isCollapsed: false, maxRows, bodyColumns: 80, scroll: { offset: 0, bodyRows: maxRows } },
+    })
+    const found = (await ui.find({ type: 'Client' })) !== undefined
+    await ui.unmount()
+    return found
+  }
+  expect(await drawn(20)).toBe(true) // the preview counts as playing
+  expect(await drawn(6)).toBe(false) // too short for the range
+  await $.turn.complete({} as Parameters<typeof $.turn.complete>[0])
+  expect(await drawn(20)).toBe(false)
+  await $.turn.start({} as Parameters<typeof $.turn.start>[0])
+  expect(await drawn(20)).toBe(true)
+  await run('off')
 })

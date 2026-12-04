@@ -1,6 +1,6 @@
 {
   "name": "ascii-spin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A rotating 3D ASCII shape above the prompt while Claude works; /spin picks the shape.",
   "author": { "name": "Munir Gargour" },
   "license": "MIT",
