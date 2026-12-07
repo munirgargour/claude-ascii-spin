@@ -1,7 +1,7 @@
 import { gradientColor, PALETTES } from './palettes'
 
 // The pure side of the `/spin game` range: a fixed eye at 1.6 m looking down +z (a little downward), over
-// crates and round red-and-white targets moving on Lissajous tracks, ray-cast per pixel (two per cell row) and drawn in ASCII: each cell is one character
+// crates and flat ASCII bullseyes (4 distance tiers) moving on Lissajous tracks, ray-cast per pixel (two per cell row) and drawn in ASCII: each cell is one character
 // (a brightness ramp, or a texture glyph by surface) in one foreground color, no backgroundColor. Randomness is a
 // parameter, so tests drive it without mounting. The surface module (range.tsx) adds input, the gun, the HUD and
 // the composition.
@@ -13,19 +13,19 @@ export type GunMesh = { name: string; lengthM: number; min: number[]; max: numbe
 export type Weapon = { name: string; mag: number; reserve: number; gap: number; auto: boolean }
 export type Crate = { x0: number; x1: number; z0: number; z1: number; h: number; hue: number }
 /**
- * A floating bullseye (a thin disc) at depth `z`, swinging left-right and up-down on its own track: x = cx + ax*sin(wx*age + px),
- * y likewise (w in rad/ms, `age` in ms); `box` [x0, x1, z0, z1] is its floor footprint. `n` is the face's unit normal (it wobbles);
- * `dead`: ms since it was hit (it flips flat).
+ * A floating bullseye at depth `z` (one of TIER_Z, drawn as SPRITES[tier]), swinging left-right and up-down on its own track:
+ * x = cx + ax*sin(wx*age + px), y likewise (w in rad/ms, `age` in ms); `box` [x0, x1, z0, z1] is its floor footprint. `sx`, `sy`, `zc`:
+ * the sprite's centre pixel and camera depth this frame (see `layout`). `dead`: ms since it was hit (it flashes and squashes).
  */
 export type Target = {
-  id: number; x: number; y: number; z: number; cx: number; cy: number; ax: number; ay: number; wx: number; wy: number; px: number; py: number
-  age: number; n: [number, number, number]; box: number[]; dead?: number
+  id: number; tier: number; x: number; y: number; z: number; cx: number; cy: number; ax: number; ay: number; wx: number; wy: number; px: number; py: number
+  age: number; sx: number; sy: number; zc: number; box: number[]; dead?: number
 }
 /** `hit`: a marker at pixel (x, y); `dust`: a puff at the world point `w`, re-projected each frame. */
 export type Mark = { kind: 'hit' | 'dust'; x: number; y: number; ttl: number; w?: [number, number, number] }
-/** A thrown grenade: `p`/`v` in world metres and m/s; `t` ms since the throw; `rest` ms since it came to rest (-1 = in the air). */
-export type Nade = { p: [number, number, number]; v: [number, number, number]; t: number; rest: number; spin: number; bounced: boolean }
-/** An explosion at the world point `w`, `age` ms ago: the burst, then the scorch mark. */
+/** A thrown grenade: `p`/`v` in world metres and m/s; `t` ms since the throw; `rest` ms since it came to rest (-1 = in the air); `air`: the flight time (ms) at which it bursts in the air, at a target. */
+export type Nade = { p: [number, number, number]; v: [number, number, number]; t: number; rest: number; spin: number; bounced: boolean; air?: number }
+/** An explosion at the world point `w`, `age` ms ago: the fireball and sparks, then the scorch mark. */
 export type Blast = { w: [number, number, number]; age: number }
 export type Frame = {
   cols: number
@@ -80,7 +80,7 @@ export type Hit = {
   kind: 'none' | 'ground' | 'crate' | 'target'
   crate?: Crate
   target?: Target
-  ring: number // the ring of a target hit, 0 = the bullseye .. 4 = the outer ring (or its rim); -1 = no target
+  ring: number // the ring of the sprite cell hit, 0 = the bullseye, more = further out; -1 = no target
   t: number // ray parameter (= camera depth) of the hit, or FAR_T when it hits nothing
   w: [number, number, number] // the world point
 }
@@ -96,10 +96,10 @@ const WEAPONS: Record<string, Weapon> = {
 
 export const ROUND_MS = 115_000 // the round clock starts at 1:55
 export const KICK_MS = 150
-export const DROP_MS = 400 // a hit target flips flat for this long, then is replaced
+const DROP_MS = 400 // a hit target flashes and squashes for this long, then is replaced
 export const MAX_TARGETS = 3 // always this many alive
-export const BLAST_R = 3 // m
-export const BURST_MS = 500
+const BLAST_R = 3 // m
+export const BURST_MS = 900 // the fireball: it swells for 250 ms, then rises and cools into smoke
 export const SCORCH_MS = 1500
 const SHAKE_MS = 200
 const FUSE_LAND = 300 // ms from coming to rest to the blast
@@ -115,10 +115,9 @@ const TARGET_ID = 100
 const PITCH = (4 * Math.PI) / 180 // the view looks a little downward
 const SP = Math.sin(PITCH)
 const CP = Math.cos(PITCH)
-const DISC_R = 0.45 // the target disc
-const DISC_HALF = 0.025 // half its thickness: 5 cm
-const DISC_LOW = 0.2 // the lowest its edge swings above the ground
-const RINGS = 5
+const LOW = 0.2 // the lowest a target's sprite edge swings above the ground
+const FIRE_R = 2 // m: the fireball's radius once it has swelled
+const SWELL_MS = 250
 const VIEW = 0.6 // a track stays within +/- this times its distance across: inside the view
 const HUES = 8
 const QB = 5 // bits per channel kept: same-color runs merge into one Text
@@ -267,44 +266,100 @@ function castCrates(crates: Crate[]) {
   }
 }
 
-// A target's parts: 0..RINGS-1 the rings of its face from the bullseye out, then its rim.
-const RIM = RINGS
+// --- the target sprites: flat, camera-facing ASCII bullseyes in 4 distance tiers
 
-function takeDisc(t: number, ti: number, part: number, nx: number, ny: number, nz: number) {
-  H.kind = TARGET; H.t = t; H.ci = -1; H.ti = ti; H.part = part; H.nx = nx; H.ny = ny; H.nz = nz
-}
+/** `art`: the drawing; `ring`: per cell 0 = the bullseye, 1.. = rings out, -1 = outside (transparent; every cell inside the outline is opaque, blank or not). */
+export type Sprite = { w: number; h: number; art: string[]; ring: Int8Array }
 
-/** A target as a 3D disc (a cylinder of axis `t.n`): its two faces, then its rim. */
-function castDisc(t: Target, ti: number) {
-  const [ax, ay, az] = t.n
-  const [ox, oy, oz] = [-t.x, EYE - t.y, -t.z]
-  const u0 = ox * ax + oy * ay + oz * az
-  const du = D.x * ax + D.y * ay + D.z * az
-  const [qx, qy, qz] = [ox - u0 * ax, oy - u0 * ay, oz - u0 * az] // the ray's start and direction across the axis
-  const [vx, vy, vz] = [D.x - du * ax, D.y - du * ay, D.z - du * az]
-  if (Math.abs(du) > 1e-9) {
-    for (let s = -1; s <= 1; s += 2) {
-      const tt = (s * DISC_HALF - u0) / du
-      if (tt <= 0 || tt >= H.t) continue
-      const r = Math.hypot(qx + tt * vx, qy + tt * vy, qz + tt * vz)
-      if (r <= DISC_R) takeDisc(tt, ti, Math.min(RINGS - 1, Math.floor((r / DISC_R) * RINGS)), s * ax, s * ay, s * az)
+/** The ring map of a drawing: a cell's ring is how many of the `edges` its normalized elliptical radius is past; past 1 it is outside. */
+function sprite(art: string[], edges: number[]): Sprite {
+  const [h, w] = [art.length, art[0]!.length]
+  const ring = new Int8Array(w * h)
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      const r = Math.hypot((i + 0.5 - w / 2) / (w / 2), (j + 0.5 - h / 2) / (h / 2))
+      ring[j * w + i] = r > 1 ? -1 : edges.filter(e => r > e).length
     }
   }
-  const a = vx * vx + vy * vy + vz * vz
-  if (a > 1e-12) {
-    const b = qx * vx + qy * vy + qz * vz
-    const disc = b * b - a * (qx * qx + qy * qy + qz * qz - DISC_R * DISC_R)
-    const tt = (-b - Math.sqrt(Math.max(0, disc))) / a
-    if (disc >= 0 && tt > 0 && tt < H.t && Math.abs(u0 + tt * du) <= DISC_HALF) {
-      takeDisc(tt, ti, RIM, (qx + tt * vx) / DISC_R, (qy + tt * vy) / DISC_R, (qz + tt * vz) / DISC_R)
-    }
+  return { w, h, art, ring }
+}
+
+/** Camera depth of each tier, nearest first. */
+export const TIER_Z = [12, 19, 27, 36]
+/** The sprite of each tier: 3 rings and a bullseye (17x9), 2 (13x7), 1 (9x5), 1 (7x3). */
+export const SPRITES: Sprite[] = [
+  sprite([
+    "    _.-'''-._    ",
+    "  .'         '.  ",
+    " /   _.---._   \\ ",
+    "|  .' _.-._ '.  |",
+    "|  ( ( (@) ) )  |",
+    "|  '. '._.' .'  |",
+    " \\   '-._.-'   / ",
+    "  '.         .'  ",
+    "    '-.___.-'    ",
+  ], [0.17, 0.38, 0.66]),
+  sprite([
+    "   _.---._   ",
+    " .'       '. ",
+    "/   _.-._   \\",
+    "|  ( (@) )  |",
+    "\\   '._.'   /",
+    " '.       .' ",
+    "   '-._.-'   ",
+  ], [0.2, 0.52]),
+  sprite([
+    "  _.-._  ",
+    " /     \\ ",
+    "|  (@)  |",
+    " \\     / ",
+    "  '-.-'  ",
+  ], [0.3]),
+  sprite([
+    " .---. ",
+    "(  @  )",
+    " '---' ",
+  ], [0.35]),
+]
+
+/** A target's half size in metres (across, up): its sprite's cells at its depth. */
+const extent = (g: Pick<Game, 'cols' | 'rows'>, t: Pick<Target, 'z' | 'tier'>) => {
+  const k = t.z / camera(g).f
+  return [(SPRITES[t.tier]!.w / 2) * k, SPRITES[t.tier]!.h * k] as const
+}
+
+/** Puts each target's sprite on screen: its centre pixel and camera depth. */
+function layout(g: Game) {
+  for (const t of g.targets) {
+    const p = project(g, t.x, t.y, t.z)
+    t.sx = p ? p.x : -1e6
+    t.sy = p ? p.y : -1e6
+    t.zc = p ? p.z : Infinity
   }
 }
 
-function castTargets(targets: Target[]) {
+let GLY = 32 // the character code of the last sprite cell found
+
+/** The ring of target `t`'s sprite at screen cell (cu, cv), or -1 where it is transparent; sets GLY. A hit one squashes toward its bottom edge. */
+function spriteCell(t: Target, cu: number, cv: number): number {
+  const sp = SPRITES[t.tier]!
+  const s = standing(t)
+  const i = cu - Math.round(t.sx - sp.w / 2)
+  if (s < 0.05 || i < 0 || i >= sp.w) return -1
+  const j = Math.floor((cv + 0.5 - (Math.round(t.sy / 2 + sp.h / 2) - sp.h * s)) / s)
+  if (j < 0 || j >= sp.h) return -1
+  GLY = sp.art[j]!.charCodeAt(i)
+  return sp.ring[j * sp.w + i]!
+}
+
+/** A target's cell takes the hit where the world behind it is farther than its depth (a crate in front hides it). */
+function castTargets(targets: Target[], cu: number, cv: number) {
   for (let i = 0; i < targets.length; i++) {
     const t = targets[i]!
-    if (Math.abs((D.x / D.z) * t.z - t.x) <= 0.7) castDisc(t, i) // else the ray passes more than a disc's reach off it
+    if (t.zc >= H.t) continue
+    const ring = spriteCell(t, cu, cv)
+    if (ring < 0) continue
+    H.kind = TARGET; H.t = t.zc; H.ci = -1; H.ti = i; H.part = ring
   }
 }
 
@@ -346,25 +401,25 @@ function castNade(n: Nade, ni: number) {
   H.kind = NADE; H.t = tn; H.ci = ni; H.part = 1; H.nx = nl[0]!; H.ny = wy; H.nz = wz
 }
 
-/** `nades`: draw the grenades too; a shot or an aim ray passes through them. */
-function trace(g: Game, dx: number, dy: number, dz: number, nades = false) {
+/** The ray at screen cell (cu, cv); `nades`: draw the grenades too (a shot or an aim ray passes through them). */
+function trace(g: Game, dx: number, dy: number, dz: number, cu: number, cv: number, nades = false) {
   setRay(dx, dy, dz)
   H.kind = NONE; H.t = Infinity; H.ci = -1; H.ti = -1
   if (dy < 0) { H.kind = GROUND; H.t = -EYE / dy; H.nx = 0; H.ny = 1; H.nz = 0 }
   castCrates(g.crates)
-  castTargets(g.targets)
+  castTargets(g.targets, cu, cv)
   if (nades) g.nades.forEach(castNade)
 }
 
 /** What the ray through a pixel position meets, nearest first. */
 export function hitAt(g: Game, px: number, py: number): Hit {
   const [dx, dy, dz] = rayAt(g, px, py)
-  g.targets.forEach(orient)
-  trace(g, dx, dy, dz)
+  layout(g)
+  trace(g, dx, dy, dz, Math.floor(px), Math.floor(py / 2))
   const t = H.kind === NONE ? FAR_T : Math.min(H.t, 80)
   const kinds = ['none', 'ground', 'crate', 'target'] as const
   return {
-    kind: kinds[H.kind]!, crate: g.crates[H.ci], target: g.targets[H.ti], ring: H.kind === TARGET ? Math.min(H.part, RINGS - 1) : -1, t, w: [dx * t, EYE + dy * t, dz * t],
+    kind: kinds[H.kind]!, crate: g.crates[H.ci], target: g.targets[H.ti], ring: H.kind === TARGET ? H.part : -1, t, w: [dx * t, EYE + dy * t, dz * t],
   }
 }
 
@@ -372,49 +427,54 @@ export function hitAt(g: Game, px: number, py: number): Hit {
 
 export const alive = (t: Target) => t.dead === undefined
 
-/** How much of the target is still up: 1, then it flips flat to 0 over DROP_MS once hit. */
-export function standing(t: Target): number {
+/** How much of the target is still up: 1, then it squashes flat to 0 over DROP_MS once hit. */
+function standing(t: Target): number {
   return t.dead === undefined ? 1 : clamp(1 - t.dead / DROP_MS, 0, 1)
 }
 
 const frac = (v: number) => v - Math.floor(v)
 
-/** The face turned to the eye with a slight wobble (so the rim shows), and tipped back flat as the target flips. */
-function orient(t: Target) {
-  const yaw = Math.atan2(-t.x, t.z) + 0.3 * Math.sin(t.age * 0.0011 + t.px)
-  const up = 0.15 * Math.sin(t.age * 0.0013 + t.py)
-  const p = up + (Math.PI / 2 - up) * (1 - standing(t))
-  t.n = [Math.sin(yaw) * Math.cos(p), Math.sin(p), -Math.cos(yaw) * Math.cos(p)]
-}
+/** Where a target's track has it at `age`. */
+const along = (t: Target, age: number) => [t.cx + t.ax * Math.sin(t.wx * age + t.px), t.cy + t.ay * Math.sin(t.wy * age + t.py)] as const
 
 /** Puts the target where its track has it at its age. */
 function place(t: Target) {
-  t.x = t.cx + t.ax * Math.sin(t.wx * t.age + t.px)
-  t.y = t.cy + t.ay * Math.sin(t.wy * t.age + t.py)
+  ;[t.x, t.y] = along(t, t.age)
 }
 
 /** Is box a clear of box b ([x0, x1, z0, z1]) by `pad`? */
 const apart = (a: number[], b: number[], pad: number) => a[0]! > b[1]! + pad || a[1]! < b[0]! - pad || a[2]! > b[3]! + pad || a[3]! < b[2]! - pad
 
-/** A new target on a random track (x +/-2..6 m, y +/-0.3..1 m with its edge at least DISC_LOW off the ground, at z 10..40; periods 3..9 s) inside the view, clear of the crates and the other targets' tracks. */
+/** Is the world point hidden from the eye by a crate? */
+function hidden(g: Game, x: number, y: number, z: number) {
+  setRay(x, y - EYE, z)
+  H.kind = NONE; H.t = 1
+  castCrates(g.crates)
+  return H.kind === CRATE
+}
+
+/** A new target on a random track (x +/-2..6 m, y +/-0.3..1 m with its sprite's edge at least LOW off the ground, at one of the 4 TIER_Z; periods 3..9 s) inside the view, clear of the crates and the other targets' tracks. */
 export function spawn(g: Game, rng: Rng = Math.random): void {
   let n = 0
   const r = () => frac(rng() + n++ * 0.618) // the n keeps a constant rng from trying one track every time
   for (let i = 0; i < 600; i++) {
     const k = i < 300 ? 1 : 1 - (i - 300) / 310 // shortcut: a crowded range gets a smaller track after 300 tries
     const ax = (2 + r() * 4) * k
-    const ay = 0.3 + r() * 0.7 // at most 3.1 m up at 10 m deep: inside the view's top
-    const z = 10 + r() * 30
+    const ay = 0.3 + r() * 0.7
+    const tier = Math.floor(r() * SPRITES.length)
+    const z = TIER_Z[tier]!
+    const [rx, ry] = extent(g, { z, tier })
     const cx = (r() * 2 - 1) * z * 0.4
     const box = [cx - ax, cx + ax, z, z]
-    if (Math.abs(cx) + ax + DISC_R > VIEW * box[2]!) continue
-    if (!g.crates.every(c => apart(box, [c.x0, c.x1, c.z0, c.z1], DISC_R + 0.3)) || !g.targets.every(o => apart(box, o.box, 2 * DISC_R + 0.3))) continue
+    if (Math.abs(cx) + ax + rx > VIEW * z) continue
+    if (!g.crates.every(c => apart(box, [c.x0, c.x1, c.z0, c.z1], rx + 0.3)) || !g.targets.every(o => apart(box, o.box, 2 * rx + 0.3))) continue
+    // shortcut: a track whose points are hidden behind a crate is refused for the first 400 tries only, so a crowded range still spawns
+    if (i < 400 && [-1, -0.5, 0, 0.5, 1].some(f => hidden(g, cx + f * ax, LOW + ry + ay, z))) continue
     const w = () => (2 * Math.PI) / ((3 + r() * 6) * 1000)
     const t: Target = {
-      id: g.nextId++, x: 0, y: 0, z, cx, cy: DISC_LOW + DISC_R + ay, ax, ay, wx: w(), wy: w(), px: r() * 2 * Math.PI, py: r() * 2 * Math.PI, age: 0, n: [0, 0, -1], box,
+      id: g.nextId++, tier, x: 0, y: 0, z, cx, cy: LOW + ry + ay, ax, ay, wx: w(), wy: w(), px: r() * 2 * Math.PI, py: r() * 2 * Math.PI, age: 0, sx: 0, sy: 0, zc: z, box,
     }
     place(t)
-    orient(t)
     g.targets.push(t)
     return
   }
@@ -536,22 +596,17 @@ function crateColor(g: Game, ci: number, face: number, x: number, y: number, z: 
   GL = code(nearEdge(c, face, u, v) ? (face === 1 ? '+' : '|') : f < 0.07 ? '-' : '=') // frame, seams, boards
 }
 
-const TKEY = (() => { const l = Math.hypot(-0.45, 0.55, -0.7); return [-0.45 / l, 0.55 / l, -0.7 / l] as const })() // the light on the targets: from the eye's side, up and left
 const RED = [214, 40, 40]
 const WHITE = [238, 238, 238]
-const RIM_RGB = [96, 96, 104]
 const FLASH = [255, 232, 96]
 
-/** Target colors: the ring's red or white (rings alternate from a red bullseye), a flash once hit; the Lambert term (against TKEY) picks the ramp character. */
+/** Target colors: the ring's red or white (rings alternate from a red bullseye), bright, with a flash once hit; the sprite's own character. */
 function targetColor(g: Game) {
   const t = g.targets[H.ti]!
-  const diffuse = Math.max(0, H.nx * TKEY[0] + H.ny * TKEY[1] + H.nz * TKEY[2])
-  const l = 0.45 + 0.75 * diffuse
-  let rgb = H.part === RIM ? RIM_RGB : H.part % 2 === 0 ? RED : WHITE
-  const red = rgb === RED
+  let rgb = H.part % 2 === 0 ? RED : WHITE
   if (t.dead !== undefined && Math.floor(t.dead / 60) % 2 === 0) rgb = mix(rgb, FLASH, 0.7)
-  R = rgb[0]! * l; G = rgb[1]! * l; B = rgb[2]! * l
-  GL = inkCode((0.1 + 0.9 * diffuse) * (red ? 0.55 : 1))
+  R = rgb[0]!; G = rgb[1]!; B = rgb[2]!
+  GL = GLY
 }
 
 /** A grenade: olive under the sun (Lambert), its lever bare metal. */
@@ -571,8 +626,88 @@ function shade(g: Game, dx: number, dy: number, dz: number) {
   else if (H.kind === CRATE) crateColor(g, H.ci, H.nx ? 0 : H.ny ? 1 : 2, t * dx, EYE + t * dy, t * dz)
   else if (H.kind === NADE) nadeColor()
   else targetColor(g)
-  const k = 1 - Math.exp(-t * 0.02)
+  const k = 1 - Math.exp(-t * (H.kind === TARGET ? 0.006 : 0.02)) // a target is mostly clear of the fog: it must stay legible
   R += (g.fog[0]! - R) * k; G += (g.fog[1]! - G) * k; B += (g.fog[2]! - B) * k
+  if (g.blasts.length && (H.kind === GROUND || H.kind === CRATE)) blastLight(g, t, dx, dy, dz)
+}
+
+// --- the explosion: a fireball volume ray-cast with the world, a flash of light, and flying sparks
+
+const FIRE = [[84, 80, 76], [200, 45, 20], [255, 120, 25], [255, 205, 60], [255, 250, 200]] // smoke, red, orange, yellow, white
+const LIGHT_MS = 300
+const SPARKS = 20
+
+/** The fireball's radius: it swells to FIRE_R over SWELL_MS (fast at first), then grows a little more as it rises. */
+const fireR = (age: number) => (age < SWELL_MS ? FIRE_R * (1 - (1 - age / SWELL_MS) ** 2) : FIRE_R * (1 + (0.2 * (age - SWELL_MS)) / (BURST_MS - SWELL_MS)))
+
+/** A fire temperature 0..1 as a color: smoke, red, orange, yellow, white. */
+function ember(k: number) {
+  const x = clamp(k, 0, 1) * 4
+  const i = Math.min(3, Math.floor(x))
+  return mix(FIRE[i]!, FIRE[i + 1]!, x - i)
+}
+
+/** One fireball against the ray: the density from the chord through the sphere (clipped by the world in front) and 3D noise, then its color blended over the pixel. True if it shows. */
+function puff(b: Blast, dx: number, dy: number, dz: number): boolean {
+  const r = fireR(b.age)
+  const [cx, cy, cz] = [b.w[0], b.w[1] - EYE + 0.5 * r + b.age / BURST_MS, b.w[2]] // it rises as it ages
+  const a = dx * dx + dy * dy + dz * dz
+  const m = cx * dx + cy * dy + cz * dz
+  const disc = m * m - a * (cx * cx + cy * cy + cz * cz - r * r)
+  if (disc <= 0) return false
+  const sq = Math.sqrt(disc)
+  const t0 = Math.max(0, (m - sq) / a)
+  const t1 = Math.min((m + sq) / a, H.t) // a crate in front hides it; the ground or a crate inside it cuts it
+  if (t1 <= t0) return false
+  const mid = (t0 + t1) / 2
+  const [px, py, pz] = [mid * dx, EYE + mid * dy, mid * dz]
+  const tick = Math.floor(b.age / 110) // the surface boils
+  const noise = 0.6 * hash(Math.floor(px * 2.2) + Math.floor(pz * 2.2) * 131, Math.floor(py * 2.2) + tick * 977) +
+    0.4 * hash(Math.floor(px * 5) + Math.floor(pz * 5) * 131 + 7, Math.floor(py * 5) + tick * 61)
+  const dens = Math.min(1, (((t1 - t0) * Math.sqrt(a)) / (2 * r)) ** 0.6 * (0.55 + 0.9 * noise))
+  const body = dens * (1 - clamp((b.age - SWELL_MS) / (BURST_MS - SWELL_MS), 0, 1)) // it thins out as smoke
+  if (body < 0.18) return false
+  const rgb = ember(dens * clamp(1 - b.age / 650, 0, 1)) // hot core, cooling to smoke by ~650 ms and toward the edge
+  const k = clamp(body * 1.6, 0, 1)
+  R += (rgb[0]! - R) * k; G += (rgb[1]! - G) * k; B += (rgb[2]! - B) * k
+  GL = inkCode(body)
+  return true
+}
+
+/** Does any live fireball show in this pixel (it has been shaded already)? */
+function fireball(g: Game, dx: number, dy: number, dz: number): boolean {
+  let on = false
+  for (const b of g.blasts) if (b.age < BURST_MS && puff(b, dx, dy, dz)) on = true
+  return on
+}
+
+/** A blast lights the ground and crates near it orange for its first LIGHT_MS. */
+function blastLight(g: Game, t: number, dx: number, dy: number, dz: number) {
+  for (const b of g.blasts) {
+    if (b.age >= LIGHT_MS) continue
+    const d = Math.hypot(t * dx - b.w[0], EYE + t * dy - b.w[1], t * dz - b.w[2])
+    const l = (1 - b.age / LIGHT_MS) * clamp(1 - d / 7, 0, 1) ** 2 * 170
+    R += l; G += l * 0.55; B += l * 0.15
+  }
+}
+
+/** A blast's debris: SPARKS points thrown out ballistically from the blast point, `k` going 1 -> 0 as each fades (0.5 to 0.9 s). */
+export function sparks(b: Blast): { x: number; y: number; z: number; k: number }[] {
+  const seed = Math.floor(b.w[0] * 97) + Math.floor(b.w[2] * 131) * 7
+  const t = b.age / 1000
+  const out: { x: number; y: number; z: number; k: number }[] = []
+  for (let i = 0; i < SPARKS; i++) {
+    const [az, up, speed, life] = [hash(seed, i * 4) * 2 * Math.PI, hash(seed, i * 4 + 1), 4 + 6 * hash(seed, i * 4 + 2), 0.5 + 0.4 * hash(seed, i * 4 + 3)]
+    const k = 1 - t / life
+    if (k <= 0) continue
+    out.push({
+      x: b.w[0] + Math.cos(az) * speed * 0.8 * t,
+      y: Math.max(0.03, b.w[1] + (0.3 + 0.9 * up) * speed * t - 0.5 * GRAV * t * t),
+      z: b.w[2] + Math.sin(az) * speed * 0.8 * t,
+      k,
+    })
+  }
+  return out
 }
 
 // --- render
@@ -597,9 +732,10 @@ function frameFor(g: Game): Frame {
 function pixelOut(g: Game, F: Frame, i: number, dx: number, dy: number, dz: number) {
   CELL = i
   shade(g, dx, dy, dz)
+  const fire = g.blasts.length > 0 && fireball(g, dx, dy, dz) // over everything it is in front of
   F.pix[i] = pack(R * GAIN, G * GAIN, B * GAIN)
   F.gl[i] = GL
-  F.pri[i] = PRI[H.kind]!
+  F.pri[i] = fire ? 5 : PRI[H.kind]!
   const solid = H.kind === CRATE || H.kind === TARGET
   F.depth[i] = solid ? H.t : Infinity
   const target = H.kind === TARGET ? g.targets[H.ti]! : undefined
@@ -613,7 +749,7 @@ export function renderWorld(g: Game): Frame {
   const k = camera(g)
   const s = g.shake / SHAKE_MS // a blast shakes the view: the picture jitters by up to 2 px, fading out
   const [sx, sy] = [2 * s * Math.sin(g.t * 0.11), 2 * s * Math.cos(g.t * 0.13)]
-  g.targets.forEach(orient)
+  layout(g)
   F.gun.fill(0)
   F.gz.fill(Infinity)
   for (let py = 0; py < F.h; py++) {
@@ -622,7 +758,7 @@ export function renderWorld(g: Game): Frame {
     const dz = v * SP + CP
     for (let px = 0; px < F.w; px++) {
       const dx = (px + 0.5 - k.cx - sx) / k.f
-      trace(g, dx, dy, dz, true)
+      trace(g, dx, dy, dz, Math.floor(px + 0.5 - sx), Math.floor((py + 0.5 - sy) / 2), true)
       pixelOut(g, F, py * F.w + px, dx, dy, dz)
     }
   }
@@ -667,18 +803,28 @@ function tickFx(g: Game, dt: number) {
   g.blasts = g.blasts.filter(b => b.age < SCORCH_MS)
 }
 
+/** Flight time in seconds to a point: 0.6 s up to 1.2 s at 30 m. */
+const flight = (x: number, z: number) => clamp(0.6 + 0.02 * Math.hypot(x - NADE_FROM[0], z - NADE_FROM[2]), 0.6, 1.2)
+
 /**
- * Throws a grenade from the lower right at the aim point: the launch velocity is solved for a fixed flight time (0.6 s up to 1.2 s
- * at 30 m) under gravity, so it arrives there. Grenades never run out.
+ * Throws a grenade from the lower right at the aim point: the launch velocity is solved for a fixed flight time under gravity, so it
+ * arrives there. Aimed at a live target it goes where the target WILL be on arrival (its track at age + T) and bursts in the air
+ * there (`air`). Grenades never run out.
  */
 export function throwNade(g: Game): void {
   const k = camera(g)
   const a = g.aim ?? { x: k.cx, y: k.cy }
-  const w = hitAt(g, a.x, a.y).w
-  const to = [w[0], Math.max(w[1], NADE_R), w[2]]
-  const T = clamp(0.6 + 0.02 * Math.hypot(to[0]! - NADE_FROM[0], to[2]! - NADE_FROM[2]), 0.6, 1.2)
-  const v: Nade['v'] = [(to[0]! - NADE_FROM[0]) / T, (to[1]! - NADE_FROM[1]) / T + 0.5 * GRAV * T, (to[2]! - NADE_FROM[2]) / T]
-  g.nades.push({ p: [...NADE_FROM], v, t: 0, rest: -1, spin: 0, bounced: false })
+  const h = hitAt(g, a.x, a.y)
+  let to: [number, number, number] = [h.w[0], Math.max(h.w[1], NADE_R), h.w[2]]
+  let T = flight(to[0], to[2])
+  const t = h.kind === 'target' && h.target && alive(h.target) ? h.target : undefined
+  for (let i = 0; t && i < 3; i++) { // T depends on where the target is on arrival, and that on T
+    const [x, y] = g.still ? [t.x, t.y] : along(t, t.age + T * 1000)
+    to = [x, y, t.z]
+    T = flight(x, t.z)
+  }
+  const v: Nade['v'] = [(to[0] - NADE_FROM[0]) / T, (to[1] - NADE_FROM[1]) / T + 0.5 * GRAV * T, (to[2] - NADE_FROM[2]) / T]
+  g.nades.push({ p: [...NADE_FROM], v, t: 0, rest: -1, spin: 0, bounced: false, ...(t && { air: T * 1000 }) })
 }
 
 /** One substep of a grenade in the air: gravity, then a crate (the first bounces it, slow; a top lands it) or the ground (rest). */
@@ -709,27 +855,43 @@ function flyNade(g: Game, n: Nade, h: number) {
   }
 }
 
-/** Blows the grenade up: the burst and scorch, the shake, and every live target within BLAST_R across the ground (any height) a kill. True if any. */
+/** Blows the grenade up: the fireball and scorch, the shake, and every live target whose centre is within BLAST_R (in 3D) a kill. True if any. */
 function explode(g: Game, n: Nade): boolean {
   g.blasts.push({ w: [n.p[0], n.p[1], n.p[2]], age: 0 })
   if (!g.still) g.shake = SHAKE_MS
   let killed = false
   for (const t of g.targets) {
-    if (!alive(t) || Math.hypot(t.x - n.p[0], t.z - n.p[2]) > BLAST_R) continue
+    if (!alive(t) || Math.hypot(t.x - n.p[0], t.y - n.p[1], t.z - n.p[2]) > BLAST_R) continue
     kill(g, t, false, 'Grenade')
     killed = true
   }
   return killed
 }
 
+/** Is the grenade within a live target's reach (its sprite's half width in metres)? */
+const touches = (g: Game, n: Nade) => g.targets.some(t => alive(t) && Math.hypot(t.x - n.p[0], t.y - n.p[1], t.z - n.p[2]) <= extent(g, t)[0])
+
+/** Advances one grenade by `dt` ms; true if it bursts on the way: in the air at its target's arrival time, or on passing within a live target's reach. */
+function advance(g: Game, n: Nade, dt: number): boolean {
+  if (n.rest >= 0) {
+    n.t += dt
+    n.rest += dt
+    return false
+  }
+  for (let left = dt; left > 0 && n.rest < 0; left -= SUB) {
+    const h = Math.min(left, SUB)
+    n.t += h
+    flyNade(g, n, h / 1000)
+    if (n.t >= (n.air ?? Infinity) || touches(g, n)) return true
+  }
+  return false
+}
+
 /** Flies, rests and fuses the grenades; true if a blast killed. */
 function stepNades(g: Game, dt: number): boolean {
   let killed = false
   for (const n of g.nades) {
-    n.t += dt
-    if (n.rest >= 0) n.rest += dt
-    for (let left = dt; left > 0 && n.rest < 0; left -= SUB) flyNade(g, n, Math.min(left, SUB) / 1000)
-    if (n.rest >= FUSE_LAND || n.t >= FUSE_MAX) {
+    if (advance(g, n, dt) || n.rest >= FUSE_LAND || n.t >= FUSE_MAX) {
       n.rest = Infinity // spent
       killed = explode(g, n) || killed
     }

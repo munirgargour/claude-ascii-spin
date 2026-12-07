@@ -325,6 +325,63 @@ test('guns spin only about Y; a short one is posed and tiled like the handgun, a
   expect(once('short-gun')).toBe(false)
 })
 
+test('pistols never fire: the handgun and a short .glb gun draw as with no shot', async () => {
+  addGun('pistol-glb', tetraGlb(0.05)) // 0.2 m long: a pistol
+  for (const g of ['handgun', 'pistol-glb']) {
+    const none = renderFrame(g, 0.6, 0, 48, 120).join('\n')
+    for (const s of [0, 100, 200, 400]) expect(renderFrame(g, 0.6, 0, 48, 120, s).join('\n')).toBe(none)
+  }
+})
+
+test('a long .glb gun fires a 3-round burst: each round recoils 300 ms and flashes on its first frame', async () => {
+  addGun('fire-gun', tetraGlb(0.5)) // 2 m long: level, muzzle toward +x
+  const frame = (shot?: number) => renderFrame('fire-gun', 0.9, 0, 30, 100, shot).join('\n')
+  const none = frame()
+  for (const s of [0, 200, 400]) {
+    expect(frame(s)).not.toBe(none)
+    expect(frame(s)).toContain('**@@@**') // the flash's core
+  }
+  for (const s of [100, 300]) {
+    expect(frame(s)).not.toBe(none) // recoil alone
+    expect(frame(s)).not.toContain('**@@@**')
+  }
+  for (const s of [700, 1500]) expect(frame(s)).toBe(none)
+  for (const s of ['donut', 'knife']) {
+    expect(renderFrame(s, 0.9, 0, 30, 100, 0).join('\n')).toBe(renderFrame(s, 0.9, 0, 30, 100).join('\n'))
+  }
+})
+
+test('the spinner fires a long gun in a 3-round burst every 2 s on the clock', async ($, on) => {
+  const glb = tetraGlb(0.5) // 2 m long: a long gun, loaded from models/guns at session start
+  const clock = mock.clock(on)
+  mock.store(on)
+  on('fs.list', (_, e) => ({
+    value: e.path.endsWith('/models/guns') ? [{ name: 'Burst Gun.glb', kind: 'file' as const, size: glb.length, mtimeMs: 0, isLink: false }] : [],
+  }))
+  on('fs.read', (_, e) => {
+    const from = e.offset ?? 0
+    return { value: { base64: (glb.subarray(from, from + (e.length ?? glb.length)) as unknown as { toBase64(): string }).toBase64() } }
+  })
+  on('command.register', () => ({ value: { command: 'spin' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const run = (args: string) => $.command.run({ command: 'spin', args } as Parameters<typeof $.command.run>[0])
+  await run('burst-gun')
+  const ui = await $.ui.mount({
+    plugin: 'ascii-spin', component: 'AbovePrompt', surface: 'terminal', viewport: { columns: 120, rows: 40, isFullscreen: false },
+    props: { isWorking: true, view: {}, hasSurvey: false, isCollapsed: false, maxRows: 20, bodyColumns: 120, scroll: { offset: 0, bodyRows: 20 } },
+  })
+  const flash: boolean[] = []
+  for (let tick = 1; tick <= 26; tick++) {
+    await clock.advance(100)
+    flash.push((await ui.findAll({ type: 'Text' })).some(t => t.text?.includes('**@@@**')))
+  }
+  await ui.unmount()
+  await run('off')
+  // rounds at ticks 20, 22, 24 (2000, 2200, 2400 ms); none at 21 (2100), 26 (2600) or 10 (1000)
+  expect([flash[19], flash[21], flash[23], flash[20], flash[25], flash[9]]).toEqual([true, true, true, false, false, false])
+})
+
 const PANE = {
   plugin: 'ascii-spin', component: 'Pane', requestId: 'range', surface: 'terminal',
   props: { title: 'ascii-spin range', isFocused: true, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 20 }, view: {} },

@@ -15,6 +15,7 @@ const UNDERLAY_KEY = 'underlay' // 'on' draws behind the fullscreen window inste
 const DEFAULT_EVERY = 10
 const MAX_EVERY = 3600
 const TICK_MS = 100
+const SHOT_EVERY_MS = 2000 // a gun shape fires this often
 const PREVIEW_MS = 3000
 const CHUNK = 4 * 1024 * 1024 // the most one $.fs.read returns
 
@@ -48,7 +49,7 @@ function start($: Engine) {
     a += 0.14
     b += 0.065
     phase += 0.011 // gradient loops every ~9 s
-    void update($, frame, () => renderTiled(name, a, b, fit, fitCols))
+    void update($, frame, () => renderTiled(name, a, b, fit, fitCols, (ticks % (SHOT_EVERY_MS / TICK_MS)) * TICK_MS))
   })
 }
 

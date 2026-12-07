@@ -372,6 +372,9 @@ export function randomShape(not?: ShapeName, pool: ShapeName[] = SHAPES): ShapeN
 }
 // Shapes that keep their pose and turn only about the vertical (Y) axis.
 const Y_ONLY = new Set<ShapeName>(['handgun', 'knife']) // knife rests level, edge down
+// A gun that fires is a shape with an entry: its barrel's tilt about Z in radians (muzzle at +x, turned up by it).
+// Pistols (the handgun and every short .glb gun) have none, so they never fire.
+const GUN_TILT = new Map<ShapeName, number>()
 
 const cache = new Map<ShapeName, Sample[]>()
 function samples(name: ShapeName): Sample[] {
@@ -415,8 +418,71 @@ function reach(name: ShapeName): { hx: number; hy: number } {
   return r
 }
 
-/** One frame of `name` at rotation angles a, b: `rows` strings of `cols` characters. */
-export function renderFrame(name: ShapeName, a: number, b: number, rows = ROWS, cols = colsFor(rows)): string[] {
+const BURST = [0, 200, 400] // ms into the cycle each round of a burst fires
+const KICK_MS = 300 // a shot's recoil eases off over this long
+const FLASH_MS = 100 // the flash and tracer show on the first frame only
+const BACK = 0.1 // recoil: model units pushed back along the barrel
+const RISE = 0.15 // recoil: radians the muzzle lifts
+
+// The muzzle tip: the point furthest along the barrel. Keyed by the samples array, so it dies with `cache`.
+const tipCache = new WeakMap<Sample[], Vec>()
+function muzzle(s: Sample[], tilt: number): Vec {
+  let tip = tipCache.get(s)
+  if (!tip) {
+    const d: Vec = [Math.cos(tilt), Math.sin(tilt), 0]
+    let best = -Infinity
+    tip = [0, 0, 0]
+    for (const { p } of s) if (dot(p, d) > best) [best, tip] = [dot(p, d), p]
+    tipCache.set(s, tip)
+  }
+  return tip
+}
+
+// A shot's recoil: back along the barrel, then the muzzle turns up, both by `k` of their full amount.
+type Kick = { pt: (p: Vec) => Vec; nv: (n: Vec) => Vec; tilt: number; flash: boolean }
+const NO_KICK: Kick = { pt: p => p, nv: n => n, tilt: 0, flash: false }
+/** The recoil `name` is in `burstMs` after its burst began: timed from the latest round, easing from full to none at KICK_MS; none for a pistol or non-gun. */
+function kickFor(name: ShapeName, burstMs?: number): Kick {
+  const tilt = GUN_TILT.get(name)
+  if (tilt === undefined || burstMs === undefined || burstMs < 0) return NO_KICK
+  const shotMs = burstMs - Math.max(...BURST.filter(t => t <= burstMs))
+  if (shotMs >= KICK_MS) return NO_KICK
+  const k = 1 - shotMs / KICK_MS
+  const [c, s, cr, sr] = [Math.cos(tilt), Math.sin(tilt), Math.cos(RISE * k), Math.sin(RISE * k)]
+  const turn = (v: Vec): Vec => [v[0] * cr - v[1] * sr, v[0] * sr + v[1] * cr, v[2]]
+  return { pt: p => turn([p[0] - c * BACK * k, p[1] - s * BACK * k, p[2]]), nv: turn, tilt, flash: shotMs < FLASH_MS }
+}
+
+type Canvas = { chars: string[]; cols: number; rows: number }
+function plot({ chars, cols, rows }: Canvas, x: number, y: number, c: string) {
+  if (x >= 0 && x < cols && y >= 0 && y < rows) chars[y * cols + x] = c
+}
+
+// A streak out of the barrel along the projected direction (dx, dy), as the line character that follows it.
+function drawTracer(cv: Canvas, tip: [number, number], dx: number, dy: number) {
+  const len = Math.max(Math.abs(dx), Math.abs(dy))
+  if (len < 0.5) return // pointing at or away from the viewer
+  const [ax, ay] = [Math.abs(dx), Math.abs(dy)]
+  const flat = ax >= 2 * ay ? '-' : ay >= 2 * ax ? '|' : undefined
+  const c = flat ?? (dx * dy > 0 ? '\\' : '/') // screen y grows down
+  for (let t = 4; t < 4 + cv.cols / 3; t++) plot(cv, Math.floor(tip[0] + (dx / len) * t), Math.floor(tip[1] + (dy / len) * t), c)
+}
+
+// The range's muzzle flash (disc of '*', core of '@', '-' and '|' spikes) over the tip, after the tracer.
+function drawFlash(cv: Canvas, tip: [number, number], back: [number, number]) {
+  const [tx, ty] = [Math.floor(tip[0]), Math.floor(tip[1])]
+  drawTracer(cv, tip, tip[0] - back[0], tip[1] - back[1])
+  for (let y = -1; y <= 1; y++) for (let x = -3; x <= 3; x++) if ((x / 3) ** 2 + (y / 1.5) ** 2 <= 1) plot(cv, tx + x, ty + y, '*')
+  for (let x = -1; x <= 1; x++) plot(cv, tx + x, ty, '@')
+  for (let i = 4; i <= 6; i++) [-i, i].forEach(x => plot(cv, tx + x, ty, '-'))
+  for (const y of [2, 3]) plot(cv, tx, ty - y, '|')
+}
+
+/**
+ * One frame of `name` at rotation angles a, b: `rows` strings of `cols` characters.
+ * `shotMs`: ms since a burst began (rounds at BURST); a long gun recoils for KICK_MS after each round and flashes on its first frame. Pistols never fire.
+ */
+export function renderFrame(name: ShapeName, a: number, b: number, rows = ROWS, cols = colsFor(rows), shotMs?: number): string[] {
   // rotate(v, 0, t) is a pure Y turn; use the faster angle so it keeps pace with the rest
   const [ra, rb] = Y_ONLY.has(name) ? [0, a] : [a, b]
   const ROWS = rows
@@ -427,8 +493,10 @@ export function renderFrame(name: ShapeName, a: number, b: number, rows = ROWS, 
   const KX = KY * 2
   const chars: string[] = new Array(ROWS * COLS).fill(' ')
   const depth: number[] = new Array(ROWS * COLS).fill(0)
-  for (const { p, n, tint, two } of samples(name)) {
-    const r = rotate(p, ra, rb)
+  const smp = samples(name)
+  const kick = kickFor(name, shotMs)
+  for (const { p, n, tint, two } of smp) {
+    const r = rotate(kick.pt(p), ra, rb)
     const ooz = 1 / (r[2] + VIEW_DIST)
     const x = Math.floor(COLS / 2 + KX * r[0] * ooz)
     const y = Math.floor(ROWS / 2 - KY * r[1] * ooz)
@@ -436,9 +504,19 @@ export function renderFrame(name: ShapeName, a: number, b: number, rows = ROWS, 
     const i = y * COLS + x
     if (ooz <= (depth[i] ?? 0)) continue
     depth[i] = ooz
-    const facing = dot(rotate(n, ra, rb), LIGHT)
+    const facing = dot(rotate(kick.nv(n), ra, rb), LIGHT)
     const lum = (two ? Math.abs(facing) : Math.max(0, facing)) * tint
     chars[i] = SHADES.charAt(Math.min(SHADES.length - 1, Math.floor(lum * SHADES.length)))
+  }
+  if (kick.flash) {
+    const proj = (v: Vec): [number, number] => {
+      const r = rotate(kick.pt(v), ra, rb)
+      const ooz = 1 / (r[2] + VIEW_DIST)
+      return [COLS / 2 + KX * r[0] * ooz, ROWS / 2 - KY * r[1] * ooz]
+    }
+    const tip = muzzle(smp, kick.tilt)
+    const back: Vec = [tip[0] - Math.cos(kick.tilt), tip[1] - Math.sin(kick.tilt), tip[2]]
+    drawFlash({ chars, cols: COLS, rows: ROWS }, proj(tip), proj(back))
   }
   const out: string[] = []
   for (let y = 0; y < ROWS; y++) out.push(chars.slice(y * COLS, (y + 1) * COLS).join(''))
@@ -450,9 +528,9 @@ const NO_TILE = new Set<ShapeName>(['knife'])
 const MAX_TILES = 3 // more copies squeeze each one narrower than it reads well
 
 /** renderFrame, repeated side by side as many times as `cols` holds a natural-width frame, at most MAX_TILES. */
-export function renderTiled(name: ShapeName, a: number, b: number, rows: number, cols: number): string[] {
+export function renderTiled(name: ShapeName, a: number, b: number, rows: number, cols: number, shotMs?: number): string[] {
   const n = NO_TILE.has(name) ? 1 : Math.min(MAX_TILES, Math.max(1, Math.floor(cols / colsFor(rows))))
-  return renderFrame(name, a, b, rows, Math.floor(cols / n)).map(row => row.repeat(n))
+  return renderFrame(name, a, b, rows, Math.floor(cols / n), shotMs).map(row => row.repeat(n))
 }
 
 // Gun models from binary glTF (.glb) files.
@@ -668,7 +746,10 @@ export function addGun(name: ShapeName, bytes: Uint8Array) {
   const short = length < SHORT_GUN_M
   BUILDERS[name] = () => (short ? tiltZ(meshSamples({ verts: level, tris }), HANDGUN_TILT) : meshSamples({ verts: level, tris }))
   Y_ONLY.add(name)
-  if (!short) NO_TILE.add(name)
+  if (!short) {
+    GUN_TILT.set(name, 0)
+    NO_TILE.add(name)
+  }
   GROUPS.guns.push(name)
   SHAPES.push(name)
 }

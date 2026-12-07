@@ -1,8 +1,8 @@
 import type { ClientKeyEvent, ClientModule, ClientPointerEvent, JsonValue } from 'claude-code'
 
 import {
-  BLAST_R, BURST_MS, camera, compose, fire, hitAt, inkCode, KICK_MS, killPayload, newGame, pack, project, renderWorld, ROUND_MS, SCORCH_MS, seeded, setAim,
-  step, throwNade,
+  BURST_MS, camera, compose, fire, hitAt, inkCode, KICK_MS, killPayload, newGame, pack, project, renderWorld, ROUND_MS, SCORCH_MS, seeded, setAim,
+  sparks, step, throwNade,
 } from './fps'
 import type { Blast, Frame, Game, GunMesh } from './fps'
 import { gradientColor } from './palettes'
@@ -301,10 +301,6 @@ function drawMarks(g: Game, F: Frame) {
   }
 }
 
-const BURST = [
-  ['@', [255, 255, 255]], ['#', [255, 232, 90]], ['*', [255, 150, 40]], ['+', [230, 50, 30]], ['.', [200, 40, 20]],
-] as const // from the core out: white, yellow, orange, red
-
 const SCORCH_R = 1.2 // m
 
 /** The scorch on the ground under a blast, over the ground pixels only, dimming over SCORCH_MS. */
@@ -320,26 +316,21 @@ function drawScorch(g: Game, F: Frame, b: Blast) {
   }
 }
 
-/** The burst: BLAST_R metres of BURST rings that expand, hollow out from the middle and dim over BURST_MS. A crate in front hides it. */
-function drawBurst(g: Game, F: Frame, b: Blast) {
-  const p = project(g, ...b.w)
-  const u = b.age / BURST_MS
-  if (!p) return
-  const r = BLAST_R * p.scale * (0.3 + 0.7 * Math.sqrt(u))
-  for (let y = Math.max(0, Math.floor(p.y - r)); y <= Math.min(F.h - 1, p.y + r); y++) {
-    for (let x = Math.max(0, Math.floor(p.x - r)); x <= Math.min(F.w - 1, p.x + r); x++) {
-      const d = Math.hypot(x + 0.5 - p.x, y + 0.5 - p.y) / r
-      if (d > 1 || d < 0.6 * u || F.depth[y * F.w + x]! < p.z - 1) continue
-      const [c, rgb] = BURST[Math.min(4, Math.floor(d * 5))]!
-      plot(F, x, y, pack(rgb[0] * (1 - u), rgb[1] * (1 - u), rgb[2] * (1 - u)), c)
-    }
+/** The debris: each spark projected with perspective (nearer = bigger), orange to yellow, fading; a crate or target in front hides it. (The fireball itself is in the world pass.) */
+function drawSparks(g: Game, F: Frame, b: Blast) {
+  for (const s of sparks(b)) {
+    const p = project(g, s.x, s.y, s.z)
+    if (!p || F.depth[Math.min(F.h - 1, Math.max(0, Math.round(p.y))) * F.w + Math.min(F.w - 1, Math.max(0, Math.round(p.x)))]! < p.z) continue
+    const near = p.scale > 6
+    const q = pack(255 * (0.4 + 0.6 * s.k), (110 + 120 * s.k) * (0.4 + 0.6 * s.k), 30 + 50 * s.k * s.k)
+    disc(F, p.x, p.y, near ? 1 : 0, q, near ? '*' : s.k > 0.5 ? '+' : '.')
   }
 }
 
 function drawBlasts(g: Game, F: Frame) {
   for (const b of g.blasts) {
     if (b.age < SCORCH_MS) drawScorch(g, F, b)
-    if (b.age < BURST_MS) drawBurst(g, F, b)
+    if (b.age < BURST_MS) drawSparks(g, F, b)
   }
 }
 

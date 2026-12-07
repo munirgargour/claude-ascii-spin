@@ -1,8 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import {
-  alive, bounty, camera, DROP_MS, fire, hitAt, KICK_MS, killPayload, MAX_TARGETS, newGame, pack, project, renderWorld, RAMP,
-  ROUND_MS, seeded, setAim, spawn, standing, step, throwNade,
+  alive, BURST_MS, bounty, camera, fire, hitAt, KICK_MS, killPayload, MAX_TARGETS, newGame, pack, project, renderWorld, RAMP,
+  ROUND_MS, seeded, setAim, spawn, SPRITES, step, throwNade, TIER_Z,
 } from '../hooks/fps'
 import type { Crate, Game, GunMesh, Target } from '../hooks/fps'
 import { PALETTES } from '../hooks/palettes'
@@ -20,9 +20,10 @@ const text = (g: Game) => {
 const gun = (name: string): GunMesh => ({ ...RIFLE, name })
 
 const DISC_Y = 1.4 // the height of a still test target's centre
-/** A target still at (x, DISC_Y, z), its face to the camera. */
+const tierFor = (z: number) => TIER_Z.reduce((best, tz, i) => (Math.abs(tz - z) < Math.abs(TIER_Z[best]! - z) ? i : best), 0)
+/** A target still at (x, DISC_Y, z), drawn with the sprite of the tier nearest z. */
 const still = (id: number, x: number, z: number): Target =>
-  ({ id, x, y: DISC_Y, z, cx: x, cy: DISC_Y, ax: 0, ay: 0, wx: 0.001, wy: 0.001, px: 0, py: 0, age: 0, n: [0, 0, -1], box: [x, x, z, z] })
+  ({ id, tier: tierFor(z), x, y: DISC_Y, z, cx: x, cy: DISC_Y, ax: 0, ay: 0, wx: 0.001, wy: 0.001, px: 0, py: 0, age: 0, sx: 0, sy: 0, zc: z, box: [x, x, z, z] })
 
 // A game with no crates but those given, and one still target at (x, z) with its face to the camera. (Stepping refills to 3.)
 function arena(z: number, x = 0, crates: Crate[] = [], mesh: GunMesh | null = null) {
@@ -33,8 +34,16 @@ function arena(z: number, x = 0, crates: Crate[] = [], mesh: GunMesh | null = nu
   return { g, t }
 }
 
-/** The pixel `r` metres right of a target's centre on its face (it faces the camera when it stands at x = 0 at age 0). */
-const faceAt = (g: Game, t: Target, r: number) => project(g, t.x + r, t.y, t.z)!
+/** The pixel at the middle of sprite cell (i, j) of a target. */
+function cellAt(g: Game, t: Target, i: number, j: number) {
+  const sp = SPRITES[t.tier]!
+  const p = project(g, t.x, t.y, t.z)!
+  return { x: Math.round(p.x - sp.w / 2) + i + 0.5, y: 2 * (Math.round(p.y / 2 - sp.h / 2) + j) + 1 }
+}
+/** The centre cell of a target's sprite: its bullseye. */
+const centerOf = (g: Game, t: Target) => cellAt(g, t, (SPRITES[t.tier]!.w - 1) / 2, (SPRITES[t.tier]!.h - 1) / 2)
+/** A cell of the sprite in the outermost ring (the left end of its middle row). */
+const rimOf = (g: Game, t: Target) => cellAt(g, t, 0, (SPRITES[t.tier]!.h - 1) / 2)
 
 const aimAt = (g: Game, p: { x: number; y: number }) => setAim(g, Math.floor(p.x), Math.floor(p.y / 2), { x: p.x, y: p.y / 2 })
 const down = (g: Game, post = (_: unknown) => {}) =>
@@ -53,59 +62,98 @@ test('projection: a farther point is nearer the horizon and smaller; +x is right
   expect(project(g, 5, 0, 10)!.x > near.x).toBe(true)
 })
 
-test('a round has 6 to 10 crates between z=6 and z=40 and 3 targets on tracks centred between z=10 and z=40', async () => {
+test('a round has 6 to 10 crates between z=6 and z=40 and 3 targets, each at one of the 4 tier depths', async () => {
   for (let s = 1; s <= 20; s++) {
     const g = newGame(seeded(s), COLS, ROWS)
     expect(g.crates.length >= 6 && g.crates.length <= 10).toBe(true)
     expect(g.crates.every(c => c.z0 >= 6 && c.z0 <= 40)).toBe(true)
     expect(g.targets.length).toBe(3)
-    expect(g.targets.every(t => t.z >= 10 && t.z <= 40 && t.ax <= 6 && t.ay <= 1)).toBe(true)
+    expect(g.targets.every(t => t.z === TIER_Z[t.tier] && t.ax <= 6 && t.ay <= 1)).toBe(true)
   }
+})
+
+test('there are 4 tiers: farther is a smaller sprite with fewer rings, down to a ring and a bullseye', async () => {
+  expect(TIER_Z.length).toBe(4)
+  expect(SPRITES.length).toBe(4)
+  expect(TIER_Z.every((z, i) => i === 0 || z > TIER_Z[i - 1]!)).toBe(true)
+  const w = SPRITES.map(s => s.w)
+  const h = SPRITES.map(s => s.h)
+  expect(w).toEqual([17, 13, 9, 7])
+  expect(h).toEqual([9, 7, 5, 3])
+  const rings = SPRITES.map(s => Math.max(...s.ring))
+  expect(rings).toEqual([3, 2, 1, 1]) // rings beyond the bullseye
+  for (const s of SPRITES) {
+    expect(s.art.every(row => row.length === s.w)).toBe(true)
+    expect(s.ring.length).toBe(s.w * s.h)
+    expect(s.ring[((s.h - 1) / 2) * s.w + (s.w - 1) / 2]).toBe(0) // the centre is the bullseye
+    expect(s.art[(s.h - 1) / 2]![(s.w - 1) / 2]).toBe('@')
+    expect(s.ring[0]).toBe(-1) // a corner is outside
+  }
+  const seen = new Set<number>()
+  for (let s = 1; s <= 30; s++) newGame(seeded(s), COLS, ROWS).targets.forEach(t => seen.add(t.tier))
+  expect(seen.size).toBe(4) // every tier turns up
 })
 
 test('the ring hit sets the score: an outer ring pays the bounty; the bullseye pays 100 more and is posted as BULL', async () => {
   const outer = arena(20)
-  const p = faceAt(outer.g, outer.t, 0.2) // ring 2 of 0..4
+  const p = rimOf(outer.g, outer.t) // the outermost ring
   aimAt(outer.g, p)
   const posts: unknown[] = []
   down(outer.g, d => posts.push(d))
   expect([outer.g.kills, outer.g.hits, outer.g.shots, outer.g.hs]).toEqual([1, 1, 1, 0])
   expect(outer.g.money).toBe(800 + bounty(20))
   expect(outer.g.feed[0]).toBe(`you [${outer.g.weapon.name}] > target +$${bounty(20)}`)
-  expect(alive(outer.t)).toBe(false) // it flips
+  expect(alive(outer.t)).toBe(false) // it flashes and squashes
   expect(posts).toEqual([killPayload(outer.g)])
   expect(outer.g.marks.some(m => m.kind === 'hit')).toBe(true)
 
   const bull = arena(20)
-  aimAt(bull.g, faceAt(bull.g, bull.t, 0))
+  aimAt(bull.g, centerOf(bull.g, bull.t))
   down(bull.g)
   expect([bull.g.hs, bull.g.money]).toEqual([1, 800 + bounty(20) + 100])
   expect(bull.g.feed[0]).toContain('BULL')
   expect(killPayload(bull.g)).toEqual({ kills: 1, hs: 1, shots: 1, hits: 1, money: bull.g.money })
 })
 
-test('a hit on the center counts BULL, one on an outer ring does not, and there is no post under the disc', async () => {
-  const { g, t } = arena(18)
-  const ring = (r: number) => hitAt(g, ...(Object.values(faceAt(g, t, r)).slice(0, 2) as [number, number]))
-  expect([ring(0).ring, ring(0.1).ring, ring(0.2).ring, ring(0.3).ring, ring(0.4).ring]).toEqual([0, 1, 2, 3, 4])
-  expect(ring(0).kind).toBe('target')
-  const under = project(g, t.x, 0.6, t.z)! // where the post was
-  expect([hitAt(g, under.x, under.y).kind, hitAt(g, under.x, under.y).ring]).toEqual(['ground', -1])
-  aimAt(g, under)
-  expect(fire(g)).toBe('miss') // dust on the ground beyond
-  aimAt(g, faceAt(g, t, 0.4))
-  g.cooldown = 0
-  expect(fire(g)).toBe('hit')
-  expect([g.hs, g.feed[0]!.includes('BULL')]).toEqual([0, false])
-  const b = arena(18)
-  aimAt(b.g, faceAt(b.g, b.t, 0))
-  expect(fire(b.g)).toBe('hit')
-  expect([b.g.hs, b.g.feed[0]!.includes('BULL')]).toEqual([1, true])
+test('a hit on the center cell counts BULL, one on an outer ring cell does not, and a cell just outside the sprite misses', async () => {
+  for (const z of TIER_Z) {
+    const { g, t } = arena(z)
+    const sp = SPRITES[t.tier]!
+    const mid = (sp.h - 1) / 2
+    const c = hitAt(g, centerOf(g, t).x, centerOf(g, t).y)
+    expect([c.kind, c.ring, c.target]).toEqual(['target', 0, t])
+    const rim = hitAt(g, rimOf(g, t).x, rimOf(g, t).y)
+    expect([rim.kind, rim.ring > 0]).toEqual(['target', true])
+    for (const [i, j] of [[-1, mid], [sp.w, mid], [(sp.w - 1) / 2, -1], [(sp.w - 1) / 2, sp.h]] as const) {
+      const p = cellAt(g, t, i, j)
+      expect(hitAt(g, p.x, p.y).kind === 'target').toBe(false) // just outside: the world behind it
+    }
+    const corner = cellAt(g, t, 0, 0) // inside the box, outside the outline
+    expect(hitAt(g, corner.x, corner.y).kind === 'target').toBe(false)
+    aimAt(g, rimOf(g, t))
+    expect(fire(g)).toBe('hit')
+    expect([g.hs, g.feed[0]!.includes('BULL')]).toEqual([0, false])
+    const b = arena(z)
+    aimAt(b.g, centerOf(b.g, b.t))
+    expect(fire(b.g)).toBe('hit')
+    expect([b.g.hs, b.g.feed[0]!.includes('BULL')]).toEqual([1, true])
+  }
+})
+
+test('a cell inside the outline hides what is behind it, blank or not: it hits, and it draws a target pixel', async () => {
+  const { g, t } = arena(12)
+  const sp = SPRITES[t.tier]!
+  const at = sp.ring.findIndex((r, k) => r >= 0 && sp.art[Math.floor(k / sp.w)]![k % sp.w] === ' ')
+  expect(at >= 0).toBe(true)
+  const p = cellAt(g, t, at % sp.w, Math.floor(at / sp.w))
+  expect(hitAt(g, p.x, p.y).kind).toBe('target')
+  const F = renderWorld(g)
+  expect(F.pri[Math.floor(p.y) * F.w + Math.floor(p.x)]).toBe(3)
 })
 
 test('occlusion: a target directly behind a crate is not hit by a shot at that pixel, and the crate takes it', async () => {
   const open = arena(25)
-  const p = faceAt(open.g, open.t, 0.2)
+  const p = centerOf(open.g, open.t)
   aimAt(open.g, p)
   expect(fire(open.g)).toBe('hit') // the same target in the open is there to be hit
   const { g, t } = arena(25, 0, [wall])
@@ -171,11 +219,12 @@ test('each target floats left-right AND up-down over time, as a sine on its own 
       for (const t of g.targets) {
         expect(t.wx >= (2 * Math.PI) / 9000 - 1e-9 && t.wx <= (2 * Math.PI) / 3000 + 1e-9).toBe(true) // periods of 3 to 9 s
         expect(Math.abs(t.x - t.cx) <= t.ax + 1e-9 && Math.abs(t.y - t.cy) <= t.ay + 1e-9).toBe(true)
-        expect(t.ax <= 6 && t.ay <= 1 && t.z >= 10 && t.z <= 40 && t.box[2] === t.z).toBe(true)
-        expect(t.y - 0.45 >= 0.2 - 1e-9).toBe(true) // floats: its edge never reaches the ground
+        expect(t.ax <= 6 && t.ay <= 1 && t.z === TIER_Z[t.tier] && t.box[2] === t.z).toBe(true)
         const p = project(g, t.x, t.y, t.z)!
-        expect(p.x >= 0 && p.x < COLS).toBe(true)
-        expect(project(g, t.x, t.y + 0.45, t.z)!.y >= 0).toBe(true) // its top stays below the view's top edge
+        const sp = SPRITES[t.tier]!
+        expect(p.y / 2 - sp.h / 2 >= 0 && p.y / 2 + sp.h / 2 <= ROWS).toBe(true) // the whole sprite stays on screen vertically
+        expect(p.x - sp.w / 2 >= 0 && p.x + sp.w / 2 <= COLS).toBe(true) // and across
+        expect(t.y - (sp.h * t.z) / camera(g).f >= 0.2 - 1e-9).toBe(true) // floats: its edge never reaches the ground
         lo.set(t.id, [Math.min(lo.get(t.id)?.[0] ?? t.x, t.x), Math.min(lo.get(t.id)?.[1] ?? t.y, t.y)])
         hi.set(t.id, [Math.max(hi.get(t.id)?.[0] ?? t.x, t.x), Math.max(hi.get(t.id)?.[1] ?? t.y, t.y)])
       }
@@ -199,7 +248,7 @@ test('targets never sit inside a crate or overlap each other, over many rounds',
   }
 })
 
-test('a hit target flashes and flips flat for 0.4 s, then is replaced: 3 live targets again within 0.5 s', async () => {
+test('a hit target flashes and squashes for 0.4 s, then is replaced: 3 live targets again within 0.5 s', async () => {
   const rng = seeded(31)
   const g = newGame(rng, COLS, ROWS, RIFLE)
   g.crates = []
@@ -207,30 +256,32 @@ test('a hit target flashes and flips flat for 0.4 s, then is replaced: 3 live ta
   const t = g.targets.find(o => !alive(o))! // the one hit (another may stand in front of it)
   expect(live(g).length).toBe(MAX_TARGETS - 1)
   const [x, y, z] = [t.x, t.y, t.z]
-  renderWorld(g)
-  const up0 = t.n[1]
-  for (let ms = 0; ms < 330; ms += 33) step(g, 33, rng)
-  renderWorld(g)
-  expect(g.targets.includes(t)).toBe(true) // still flipping
-  expect(t.n[1] > 0.8 && t.n[1] > up0).toBe(true) // the face is up
+  const rows = () => { const F = renderWorld(g); const ys = new Set<number>(); F.id.forEach((_, i) => { if (F.pri[i] === 3 && Math.abs(F.depth[i]! - t.zc) < 1e-3) ys.add(Math.floor(i / F.w / 2)) }); return ys.size }
+  const full = SPRITES[t.tier]!.h
+  const cols: string[] = []
+  for (let ms = 0; ms < 330; ms += 33) { step(g, 33, rng); cols.push(draw(g).col.join('')) }
+  expect(g.targets.includes(t)).toBe(true) // still there, flashing and shrinking
+  expect(new Set(cols).size > 3).toBe(true) // the frame changes as it flashes
+  expect(rows() < full).toBe(true) // squashed
   expect([t.x, t.y, t.z]).toEqual([x, y, z]) // it stays where it was hit
   for (let ms = 330; ms < 500; ms += 33) step(g, 33, rng)
   expect(g.targets.includes(t)).toBe(false)
   expect([g.targets.length, live(g).length]).toEqual([MAX_TARGETS, MAX_TARGETS])
-  expect(standing(t)).toBe(Math.max(0, 1 - (t.dead ?? 0) / DROP_MS))
 })
 
-test('a target faces the camera with a slight wobble, so its rim shows', async () => {
-  const { g, t } = arena(15, 6)
-  const seen = new Set<string>()
-  for (let age = 0; age < 6000; age += 250) {
-    t.age = age
-    renderWorld(g)
-    seen.add(t.n.map(v => v.toFixed(2)).join())
-    const eye = Math.hypot(t.x, t.z)
-    expect((-t.x * t.n[0] - t.z * t.n[2]) / eye > 0.9).toBe(true) // within ~25 degrees of straight at the eye
-  }
-  expect(seen.size > 10).toBe(true)
+test('a hit target flashes the flash color, once, then squashes toward its bottom edge', async () => {
+  const { g, t } = arena(12)
+  const sp = SPRITES[t.tier]!
+  const p = centerOf(g, t)
+  const colorAt = () => { const D = draw(g); return D.col[Math.floor(p.y / 2) * D.cols + Math.floor(p.x)]! }
+  const before = colorAt()
+  t.dead = 10 // the flash is on
+  expect(colorAt()).not.toBe(before)
+  t.dead = 0.7 * 400 // squashed to 30%: the centre cell is no longer on the sprite's middle row
+  expect(hitAt(g, p.x, p.y).kind === 'target').toBe(false)
+  const low = cellAt(g, t, (sp.w - 1) / 2, sp.h - 1) // the bottom row stays put
+  g.cross = undefined
+  expect(renderWorld(g).pri[Math.floor(low.y) * g.cols + Math.floor(low.x)]).toBe(3)
 })
 
 test('the camera is fixed: the pointer at the edge does not move the world', async () => {
@@ -249,22 +300,43 @@ const pixelsOf = (g: Game, t: Target) => {
   return { F, out }
 }
 
-test('a target is a round disc in ASCII: ramp characters, a bullseye in the middle, and a different flash once hit', async () => {
-  const { g, t } = arena(6)
+test('a target is its tier sprite in ASCII, centered on its position, with the bullseye in the middle, and a different color once hit', async () => {
+  for (const z of TIER_Z) {
+    const { g, t } = arena(z)
+    const sp = SPRITES[t.tier]!
+    const { F, out } = pixelsOf(g, t)
+    const cells = new Set(out.map(i => Math.floor(i / F.w / 2) * F.w + (i % F.w)))
+    expect(cells.size).toBe(sp.ring.filter(r => r >= 0).length) // every opaque cell, no more
+    const glyphs = new Set(out.map(i => String.fromCharCode(F.gl[i]!)))
+    expect(glyphs.has('@')).toBe(true)
+    expect([...glyphs].every(c => sp.art.some(row => row.includes(c)))).toBe(true) // only the drawing's characters
+    const bull = out.filter(i => F.bull[i])
+    expect(bull.length >= 2).toBe(true)
+    const xs = out.map(i => i % F.w)
+    const mid = (Math.min(...xs) + Math.max(...xs) + 1) / 2
+    expect(Math.abs(bull.reduce((a, i) => a + (i % F.w) + 0.5, 0) / bull.length - mid) < 1).toBe(true) // centered on the sprite
+    expect(Math.abs(mid - project(g, t.x, t.y, t.z)!.x) <= 1).toBe(true) // and on the target's position
+    const before = out.map(i => F.pix[i]).join()
+    t.dead = 10
+    const hit = pixelsOf(g, t)
+    expect(hit.out.map(i => hit.F.pix[i]).join()).not.toBe(before) // flashing
+  }
+})
+
+test('farther sprites are smaller on screen: the cells a target covers fall with its tier', async () => {
+  const counts = TIER_Z.map(z => { const { g, t } = arena(z); const { F, out } = pixelsOf(g, t); return new Set(out.map(i => Math.floor(i / F.w / 2) * F.w + (i % F.w))).size })
+  expect(counts.every((c, i) => i === 0 || c < counts[i - 1]!)).toBe(true)
+})
+
+test('a crate in front hides a target: its pixels there are the crate, and the target shows beside it', async () => {
+  const front: Crate = { x0: -0.2, x1: 0.2, z0: 6, z1: 7, h: 4, hue: 2 }
+  const { g, t } = arena(19, 0, [front])
   const { F, out } = pixelsOf(g, t)
-  const glyphs = new Set(out.map(i => String.fromCharCode(F.gl[i]!)))
-  expect(out.length > 50).toBe(true)
-  expect(glyphs.size >= 2).toBe(true)
-  expect([...glyphs].every(c => RAMP.includes(c) && c !== ' ')).toBe(true)
-  const bull = out.filter(i => F.bull[i])
-  expect(bull.length >= 2 && bull.length < out.length / 4).toBe(true)
-  const xs = out.map(i => i % F.w)
-  const mid = (Math.min(...xs) + Math.max(...xs)) / 2
-  expect(Math.abs(bull.reduce((a, i) => a + (i % F.w), 0) / bull.length - mid) < 1).toBe(true) // centered on the disc
-  const before = out.map(i => F.pix[i]).join()
-  t.dead = 10
-  const hit = pixelsOf(g, t)
-  expect(hit.out.map(i => hit.F.pix[i]).join()).not.toBe(before) // flashing
+  const free = arena(19).g
+  const all = pixelsOf(free, free.targets[0]!).out.length
+  expect(out.length > 0 && out.length < all).toBe(true) // part of it is hidden
+  const p = centerOf(g, t)
+  expect(F.pri[Math.floor(p.y) * F.w + Math.floor(p.x)]).toBe(2)
 })
 
 test('the cells across one target include red-ish and white-ish colors', async () => {
@@ -493,32 +565,24 @@ test('a seeded frame is the same frame, and it includes a target', async () => {
   for (let i = 0; i < 40; i++) step(g, 100, rng)
   const F = renderWorld(g)
   expect(g.targets.some(t => F.id.includes(100 + t.id))).toBe(true)
-  expect(frameHash(g)).toBe('5ff8130e')
+  expect(frameHash(g)).toBe('23807cb9')
 })
 
-test('a seeded frame shows a bullseye: a round disc of rings in a ramp of characters, floating with no post', async () => {
-  const g = newGame(half, COLS, ROWS)
-  g.crates = []
-  const t = still(99, 0, 7)
-  g.targets = [t]
-  const { F, out } = pixelsOf(g, t)
-  const rows = out.map(i => Math.floor(i / F.w) >> 1)
-  const cols = out.map(i => i % F.w)
-  const D = draw(g)
-  const crop: string[] = []
-  for (let y = Math.min(...rows) - 1; y <= Math.max(...rows) + 1; y++) {
-    crop.push('|' + D.ch.slice(y * D.cols + Math.min(...cols) - 2, y * D.cols + Math.max(...cols) + 3).join('') + '|')
+test('a seeded frame shows each tier drawn out as its sprite: the drawing in the cells, legible, floating with no post', async () => {
+  for (const z of TIER_Z) {
+    const g = newGame(half, COLS, ROWS)
+    g.crates = []
+    const t = still(99, 0, z)
+    g.targets = [t]
+    const sp = SPRITES[t.tier]!
+    const D = draw(g)
+    const crop = (c: { ch: string[] }) => sp.art.map((row, j) => [...row].map((_, i) => {
+      const k = j * sp.w + i
+      const p = cellAt(g, t, i, j)
+      return sp.ring[k]! >= 0 ? c.ch[Math.floor(p.y / 2) * D.cols + Math.floor(p.x)]! : ' '
+    }).join(''))
+    expect(crop(D)).toEqual(sp.art.map((row, j) => [...row].map((ch, i) => (sp.ring[j * sp.w + i]! >= 0 ? ch : ' ')).join('')))
   }
-  expect(crop).toEqual([
-    '|                |',
-    '|    ===##===    |',
-    '|   =##====##=   |',
-    '|  =#==#==#==#=. |',
-    '|_ =##=####=##=_ |',
-    '|_ ===##==##===_,|',
-    '|___ ========..__|',
-    '|__ ,,...,,_...,,|',
-  ])
 })
 
 test('a frame at 130x60 with a 1500-triangle gun draws in under 16 ms, in under 4000 Text runs', async () => {
@@ -660,6 +724,50 @@ test('a target within 3 m of the blast is hit (a kill with the bounty, no BULL, 
   }
 })
 
+test('a grenade aimed at a live, unobstructed target kills it: at least 90% over 20 seeded games', async () => {
+  let [tried, killed] = [0, 0]
+  for (let s = 1; s <= 20; s++) {
+    const rng = seeded(s)
+    const g = newGame(rng, 136, 59)
+    step(g, 700 + s * 331, rng) // each at its own phase of the tracks
+    const t = g.targets.find(o => { const p = project(g, o.x, o.y, o.z)!; return alive(o) && hitAt(g, p.x, p.y).target === o })
+    if (!t) continue
+    const p = project(g, t.x, t.y, t.z)!
+    aimAt(g, p)
+    throwNade(g)
+    expect(g.nades[0]!.air! > 600 && g.nades[0]!.air! < 1250).toBe(true) // it bursts in the air on arrival
+    tried++
+    for (let i = 0; i < 100 && g.blasts.length === 0; i++) step(g, 33, rng)
+    if (t.dead !== undefined) killed++
+  }
+  expect(tried >= 15).toBe(true)
+  expect(killed >= 0.9 * tried).toBe(true)
+})
+
+test('a grenade in the air that passes within a target\'s reach bursts at once; one aimed at the ground has no air burst', async () => {
+  const { g, t } = arena(19)
+  g.nades.push({ p: [t.x, t.y, t.z - 3], v: [0, 0, 20], t: 0, rest: -1, spin: 0, bounced: false })
+  for (let i = 0; i < 10 && g.blasts.length === 0; i++) step(g, 10, half)
+  expect(g.blasts.length).toBe(1)
+  expect(t.dead !== undefined).toBe(true) // the blast is on the target: a kill
+  expect(Math.hypot(g.blasts[0]!.w[0] - t.x, g.blasts[0]!.w[1] - t.y, g.blasts[0]!.w[2] - t.z) < 1.6).toBe(true)
+  const h = field()
+  aimAt(h, { x: 65, y: 100 })
+  throwNade(h)
+  expect(h.nades[0]!.air).toBe(undefined)
+})
+
+test('a blast kills by 3D distance: a target 3.2 m above the blast point is safe, one 2.5 m to the side is not', async () => {
+  const g = field()
+  g.nades.push({ p: [0, 0.12, 20], v: [0, 0, 0], t: 1799, rest: -1, spin: 0, bounced: false })
+  const [high, side] = [still(70, 0, 20), still(71, 2.5, 20)]
+  high.cy = high.y = 0.12 + 3.2 // (a still target is re-placed on its track every step)
+  side.cy = side.y = 0.12
+  g.targets = [high, side, g.targets[0]!]
+  step(g, 5, half)
+  expect([high.dead, side.dead !== undefined]).toEqual([undefined, true])
+})
+
 test('grenades never run out: 10 presses throw 10, and the HUD shows G ∞', async () => {
   const g = field()
   aimAt(g, { x: 65, y: 100 })
@@ -669,27 +777,102 @@ test('grenades never run out: 10 presses throw 10, and the HUD shows G ∞', asy
   expect(text(g)[ROWS - 1]).toContain('G ∞')
 })
 
-test('the blast draws burst characters around the blast point, which expand and are gone after 0.5 s; a scorch stays a while', async () => {
+/** The fireball's pixels (the effect priority) in the world pass for a blast at `w`, `age` ms old, with the crates given. */
+function fireAt(w: [number, number, number], age: number, crates: Crate[] = []) {
+  const g = newGame(half, COLS, ROWS)
+  g.crates = crates
+  g.targets = []
+  g.blasts = [{ w, age }]
+  const F = renderWorld(g)
+  const px: number[] = []
+  for (let i = 0; i < F.pri.length; i++) if (F.pri[i] === 5) px.push(i)
+  return { g, F, px }
+}
+
+const spanOf = (F: { w: number }, px: number[]) => {
+  const xs = px.map(i => i % F.w)
+  const ys = px.map(i => Math.floor(i / F.w))
+  return Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) + 1
+}
+
+test('the fireball is a 3D volume: its screen footprint grows from 50 ms to 250 ms, and is gone after BURST_MS; a scorch stays a while', async () => {
+  const w: [number, number, number] = [0, 0.12, 15]
+  const [a, b, c] = [fireAt(w, 50), fireAt(w, 250), fireAt(w, 500)]
+  expect(a.px.length > 5).toBe(true)
+  expect(b.px.length > 3 * a.px.length).toBe(true) // swells fast
+  expect(spanOf(b.F, b.px) > 1.8 * spanOf(a.F, a.px)).toBe(true)
+  expect(c.px.length > 0).toBe(true) // still there, cooling
+  expect(fireAt(w, BURST_MS + 1).px.length).toBe(0)
+  const g = b.g
+  g.blasts = []
+  const base = text(g)
+  g.blasts = [{ w, age: BURST_MS + 100 }]
+  expect(text(g).some((row, y) => [...row].some((ch, x) => ch === ':' && base[y]![x] !== ':'))).toBe(true) // the scorch remains
+  g.blasts = [{ w, age: 1600 }]
+  expect(text(g)).toEqual(base) // all gone
+})
+
+test('the same fireball is smaller farther away: perspective', async () => {
+  const [near, far] = [fireAt([0, 0.12, 12], 250), fireAt([0, 0.12, 30], 250)]
+  expect(far.px.length > 0 && far.px.length < near.px.length / 3).toBe(true)
+  expect(spanOf(far.F, far.px) < spanOf(near.F, near.px) * 0.6).toBe(true)
+})
+
+test('a crate between the eye and the blast hides the fireball; one behind it does not', async () => {
+  const w: [number, number, number] = [0, 0.12, 20]
+  expect(fireAt(w, 250).px.length > 100).toBe(true)
+  expect(fireAt(w, 250, [wall]).px.length).toBe(0) // wall: z 10..12, 4 m high, x -3..3
+  const behind: Crate = { x0: -3, x1: 3, z0: 24, z1: 26, h: 4, hue: 2 }
+  const open = fireAt(w, 250)
+  const shut = fireAt(w, 250, [behind])
+  expect(shut.px.length).toBe(open.px.length) // the same fireball, in front of the crate
+})
+
+test('the fireball hides what is behind it and is not a hit target: shots pass through it', async () => {
+  const { g, t } = arena(27)
+  const p = centerOf(g, t)
+  const before = renderWorld(g).pri[Math.floor(p.y) * g.cols + Math.floor(p.x)]
+  expect(before).toBe(3)
+  g.blasts = [{ w: [t.x, t.y - 1, t.z - 6], age: 250 }] // a fireball in front of the target
+  const F = renderWorld(g)
+  expect(F.pri[Math.floor(p.y) * g.cols + Math.floor(p.x)]).toBe(5)
+  expect(hitAt(g, p.x, p.y).kind).toBe('target') // the shot goes through it
+  aimAt(g, p)
+  expect(fire(g)).toBe('hit')
+})
+
+test('the fireball core is hotter than its edge: yellow-white in the middle, red and smoke toward the rim, darker as it ages', async () => {
+  const w: [number, number, number] = [0, 0.12, 14]
+  const green = (q: number) => (q >> 5) & 31
+  const bands = (age: number) => {
+    const { F, px } = fireAt(w, age)
+    const xs = px.map(i => i % F.w)
+    const ys = px.map(i => Math.floor(i / F.w))
+    const [mx, my] = [xs.reduce((s, v) => s + v, 0) / px.length, ys.reduce((s, v) => s + v, 0) / px.length]
+    const reach = Math.max(...px.map((_, k) => Math.hypot(xs[k]! - mx, ys[k]! - my)))
+    const ring = (lo: number, hi: number) => {
+      const q = px.filter((_, k) => { const d = Math.hypot(xs[k]! - mx, ys[k]! - my) / reach; return d >= lo && d < hi })
+      return q.reduce((s, i) => s + green(F.pix[i]!), 0) / Math.max(1, q.length)
+    }
+    return { core: ring(0, 0.4), edge: ring(0.75, 1.01) }
+  }
+  const young = bands(100)
+  expect(young.core > young.edge + 3).toBe(true)
+  expect(young.core >= 24).toBe(true) // yellow-white: the green channel high
+  const old = bands(700)
+  expect(old.core < young.core - 6).toBe(true) // cooled
+})
+
+test('sparks fly out of the blast and are all gone once faded', async () => {
   const g = newGame(half, COLS, ROWS)
   g.crates = []
   g.targets = []
   const w: [number, number, number] = [0, 0.12, 12]
-  const p = project(g, ...w)!
-  const base = text(g)
-  const changed = (age: number) => {
-    g.blasts = [{ w, age }]
-    const out: { c: string; d: number }[] = []
-    text(g).forEach((row, y) => [...row].forEach((c, x) => { if (c !== base[y]![x]) out.push({ c, d: Math.hypot(x + 0.5 - p.x, 2 * y + 1 - p.y) }) }))
-    return out
-  }
-  const early = changed(100)
-  for (const c of '@#*+') expect(early.some(e => e.c === c)).toBe(true)
-  const r100 = Math.max(...early.map(e => e.d))
-  expect(r100 <= 3 * p.scale).toBe(true)
-  expect(Math.max(...changed(400).map(e => e.d)) > r100).toBe(true) // expanding
-  const late = changed(700)
-  expect(late.length > 0 && late.every(e => e.c === ':')).toBe(true) // only the scorch is left
-  expect(changed(1600).length).toBe(0)
+  g.blasts = [{ w, age: 300 }]
+  const sparks = () => { const world = renderWorld(g).pix.slice(); const F = draw(g); return [...F.pri.keys()].filter(i => F.pix[i] !== world[i] && !F.gun[i] && F.gl[i] !== 58) } // drawn over the world pass, not the gun or the scorch (':')
+  expect(sparks().length >= 15).toBe(true)
+  g.blasts = [{ w, age: 1100 }]
+  expect(sparks().length).toBe(0) // all faded
 })
 
 test('a grenade is drawn in olive with the ramp, and a crate in front of it hides it', async () => {

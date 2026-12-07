@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.0 - 2026-12-07
+
+- Added: long guns in the spinner (`ak47`, `awp`, `m249`, `m4a1s`, `mp5sd` and any `.glb` gun 0.5 m or longer) fire a 3-round burst every 2 seconds, rounds 0.2 s apart, each with a recoil kick back and up, a muzzle flash and a tracer streak, styled after the shot in `/spin game`. Pistols (the handgun, `deagle`, any shorter `.glb`) do not fire. Other shapes are unchanged.
+- Changed: `/spin game` targets are flat ASCII-art bullseyes instead of 3D discs, at 4 fixed distances (12, 19, 27, 36 m) with 4 drawings from 17x9 down to 7x3 characters; rings alternate red and white from the `@` bullseye. A hit target flashes and squashes, then is replaced.
+- Fixed: grenades thrown at a target now kill it. The arc passed through the floating target and landed metres behind it, out of the blast (5 of 40 throws killed). A throw at a target now leads it to where it will be on arrival and bursts there, a grenade also bursts on contact with a target, and the 3 m blast is measured in 3D (39 of 40 throws kill).
+- Changed: the grenade explosion is a 3D fireball in the world instead of flat screen rings: it swells to 2 m in 0.25 s, rises and cools into smoke by 0.9 s, is hidden by crates in front of it, shrinks with distance, and throws out sparks. The scorch mark stays.
+- Verified: `claude plugin test .` 87 pass, 0 fail.
+
 ## 0.7.0 - 2026-12-04
 
 - Changed: targets float with no post (the wooden base is gone) and swing left-right and up-down at a fixed depth, each on its own track (0.3 to 1 m up and down, edge never below 0.2 m, top kept inside the view).
