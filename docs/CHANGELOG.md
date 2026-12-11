@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.1 - 2026-12-11
+
+- Changed: `/spin game` target drawings use round glyphs: each ring's edge is drawn in `o`, `O` and `0` (outermost) around an `@@@` bullseye, on exactly the cells that score as that ring, replacing the thin `_.-'` line outlines.
+- Verified: `claude plugin test .` 87 pass, 0 fail.
+
 ## 0.8.0 - 2026-12-07
 
 - Added: long guns in the spinner (`ak47`, `awp`, `m249`, `m4a1s`, `mp5sd` and any `.glb` gun 0.5 m or longer) fire a 3-round burst every 2 seconds, rounds 0.2 s apart, each with a recoil kick back and up, a muzzle flash and a tracer streak, styled after the shot in `/spin game`. Pistols (the handgun, `deagle`, any shorter `.glb`) do not fire. Other shapes are unchanged.

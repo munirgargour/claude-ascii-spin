@@ -565,7 +565,7 @@ test('a seeded frame is the same frame, and it includes a target', async () => {
   for (let i = 0; i < 40; i++) step(g, 100, rng)
   const F = renderWorld(g)
   expect(g.targets.some(t => F.id.includes(100 + t.id))).toBe(true)
-  expect(frameHash(g)).toBe('23807cb9')
+  expect(frameHash(g)).toBe('85c22e2a')
 })
 
 test('a seeded frame shows each tier drawn out as its sprite: the drawing in the cells, legible, floating with no post', async () => {
